@@ -33,10 +33,8 @@ in
   };
 
   config = {
-    abImage = {
-      slots = "file";
-      espSize = lib.mkDefault "128M";
-    };
+    # The default ESP size (256M) has to hold two UKIs beside the firmware.
+    abImage.slots = "file";
 
     raspberryPi.configTxt = lib.mkBefore ''
       kernel=u-boot.bin
