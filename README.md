@@ -8,13 +8,13 @@ MACHINE=raspberry-pi-3 \
 SD_CARD=/dev/sda \
 NIXPKGS_REV=3cd6203 # nixos-26.05-small
 
-nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE --out-link out-links/$MACHINE
+nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -A $MACHINE --out-link out-links/$MACHINE
 ```
 
 ## Building
 
 ### Machines
-Select one of the [machines](./machines/) and set the environment variable.
+Every directory in [machines](./machines/) is an attribute of `default.nix` (except the `generic-*` bases and `common`). Select one and set the environment variable.
 ```shell
 export MACHINE=raspberry-pi-3
 ```
@@ -34,8 +34,10 @@ But you can also set it to a branch name like `nixos-26.05-small`.
 
 ### Build
 ```shell
-nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE --out-link out-links/$MACHINE
+nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -A $MACHINE --out-link out-links/$MACHINE
 ```
+
+Without `-A`, `nix-build` builds the images of all machines (links `result`, `result-2`, ...).
 
 The board specific build commands below omit `-I nixpkgs=...` for brevity. They assume the same nixpkgs as in Build.
 
@@ -67,7 +69,7 @@ Slots are GPT partitions (`20-store-a`, `30-store-b`) on most boards. The Raspbe
    ```
 2. Build the update and serve the resulting directory (UKI, store slot, `SHA256SUMS`) at that URL:
    ```shell
-   nix-build -I machine=machines/$MACHINE -A config.system.build.sysupdate-package --out-link out-links/$MACHINE-update
+   nix-build -A $MACHINE.config.system.build.sysupdate-package --out-link out-links/$MACHINE-update
    ```
 3. On the board: `sudo updatectl check && sudo updatectl update && sudo reboot`
 
@@ -79,7 +81,7 @@ Kernel and bootloader updates come with the UKI. U-Boot and other firmware in ra
 [`machines/bpi-r4-pro`](./machines/bpi-r4-pro/) builds a microSD image. Kernel, U-Boot and ATF are cross compiled. The rest of the system is a native aarch64 build, so the build machine needs aarch64 binfmt emulation (`boot.binfmt.emulatedSystems`).
 
 ```shell
-nix-build -I machine=machines/bpi-r4-pro --out-link out-links/bpi-r4-pro
+nix-build -A bpi-r4-pro --out-link out-links/bpi-r4-pro
 ```
 
 Flash it as described under [Flashing](#flashing) (at least an 8 GB card), set the boot switch to SD and connect to the USB-C debug port with `picocom -b 115200 /dev/ttyACM0`.
@@ -90,7 +92,7 @@ The bootloader prints `EMI: DDR4 4BG mode` and `DRAM: 8 GiB`, then runs `bootflo
 [`machines/roc-rk3328-cc`](./machines/roc-rk3328-cc/) builds a microSD image for the ROC-RK3328-CC ("Renegade", V1.1-A). U-Boot (`roc-cc-rk3328_defconfig`) is built from source and written to sector 64 of the image.
 
 ```shell
-nix-build -I machine=machines/roc-rk3328-cc --out-link out-links/roc-rk3328-cc
+nix-build -A roc-rk3328-cc --out-link out-links/roc-rk3328-cc
 ```
 
 Flash it as described under [Flashing](#flashing). The serial console runs at 1.5 Mbaud: `picocom -b 1500000 /dev/ttyUSB0`.
@@ -99,7 +101,7 @@ Flash it as described under [Flashing](#flashing). The serial console runs at 1.
 [`machines/rockpro64`](./machines/rockpro64/) builds an image for the RockPro64 (RK3399) that boots from the eMMC module. U-Boot (`rockpro64-rk3399_defconfig`, with TF-A) is built from source and written to sector 64 of the image.
 
 ```shell
-nix-build -I machine=machines/rockpro64 --out-link out-links/rockpro64
+nix-build -A rockpro64 --out-link out-links/rockpro64
 ```
 
 Write the image to the eMMC module with a USB eMMC adapter, as in [Flashing](#flashing). Without an adapter, boot this image from microSD and stream it to the eMMC from the host. The eMMC is the `mmcblkN` whose `/sys/block/mmcblkN/device/type` reads `MMC`; the microSD card reads `SD`:
@@ -120,14 +122,14 @@ The image selects `rockchip/rk3399-rockpro64.dtb`. If Ethernet, audio or USB mis
 [`machines/espressobin`](./machines/espressobin/) and [`machines/espressobin-ultra`](./machines/espressobin-ultra/) build microSD images for the Marvell Armada 3720 boards.
 
 ```shell
-nix-build -I machine=machines/espressobin --out-link out-links/espressobin
-nix-build -I machine=machines/espressobin-ultra --out-link out-links/espressobin-ultra
+nix-build -A espressobin --out-link out-links/espressobin
+nix-build -A espressobin-ultra --out-link out-links/espressobin-ultra
 ```
 
 The Armada 3720 can't boot from microSD; it starts the bootloader in its SPI NOR flash. The images therefore carry a from-source bootloader (TF-A + Marvell DDR init + mainline U-Boot) as files on the FAT `ESP` partition (partition 1), to be written to SPI once. Mainline U-Boot then boots systemd-boot from the SD card through UEFI. The UKI carries the DTBs of all ESPRESSObin variants (v5/v7, with/without eMMC), and systemd-stub picks the one matching the board U-Boot reports. To build only the bootloader images:
 
 ```shell
-nix-build -I machine=machines/espressobin -E '(import ./default.nix).config.system.build.firmware'
+nix-build -A espressobin.config.system.build.firmware
 ```
 
 The DDR init must match the board's RAM; a wrong image leaves the board unbootable until UART recovery. The ESPRESSObin image ships one file per RAM configuration (the Ultra image has a single `flash-image.bin`):
