@@ -1,0 +1,153 @@
+# A tag v<version> gets a GitHub release with the image and the update files of every machine,
+# built by build.yml with system.image.version = <version>. The update files of all machines lie
+# side by side, with one SHA256SUMS covering them.
+#
+# nixos/custom.nix is not part of CI: the release images have the default login.
+#
+# Run by hand (workflow_dispatch) it builds everything as version 0 and keeps the release files
+# as an artifact, without a release: a dry run for a branch.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Version from the tag
+        id: version
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=0
+          fi
+          if ! [[ $version =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
+            echo "::error::the tag does not name a version: v<version>, starting with a digit"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: version
+    # A called workflow can't get more than its caller grants.
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  release:
+    name: Release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Without merge-multiple: every artifact into artifacts/<name>/, since all update
+      # packages have a SHA256SUMS.
+      - name: Download the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: artifacts
+
+      - name: Download the update packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: update-*
+          path: artifacts
+
+      - name: Collect the files
+        run: |
+          mkdir release
+          add() {
+            if [ -e "release/${1##*/}" ]; then
+              echo "::error::two files named ${1##*/}"
+              exit 1
+            fi
+            mv "$1" release/
+          }
+          : > images.md
+          for dir in artifacts/image-*; do
+            for f in "$dir"/*; do
+              echo "- ${dir#artifacts/image-}: \`${f##*/}\`" >> images.md
+              add "$f"
+            done
+          done
+          : > SHA256SUMS
+          files=0
+          for dir in artifacts/update-*; do
+            cat "$dir/SHA256SUMS" >> SHA256SUMS
+            for f in "$dir"/*; do
+              if [ "${f##*/}" != SHA256SUMS ]; then
+                add "$f"
+                files=$((files + 1))
+              fi
+            done
+          done
+          if [ "$(wc -l < SHA256SUMS)" -ne "$files" ]; then
+            echo "::error::SHA256SUMS does not list every update file"
+            exit 1
+          fi
+          sort -k 2 SHA256SUMS > release/SHA256SUMS
+          (cd release && sha256sum --strict -c SHA256SUMS)
+          ls -l release
+
+      - name: Release notes
+        run: |
+          {
+            cat <<'END'
+          **Warning:** these images have the default login `nixos` / `nixos`, with SSH password
+          logins enabled (`nixos/custom.nix` is not part of CI). Only use them on a trusted network.
+
+          ## Images
+
+          END
+            cat images.md
+            cat <<'END'
+
+          Flash an image to an SD card (or eMMC), replacing `x.img.zst` and `/dev/sdX`:
+
+          ```shell
+          zstd -dcf x.img.zst | dd of=/dev/sdX bs=1M
+          ```
+
+          Some boards need further steps, see the README. The other files are the update packages,
+          listed in `SHA256SUMS`.
+          END
+          } > notes.md
+          cat notes.md
+
+      - name: Keep the release files
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release
+          path: |
+            notes.md
+            release/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

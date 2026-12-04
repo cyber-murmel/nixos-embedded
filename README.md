@@ -184,3 +184,18 @@ The vendor U-Boot that ships on older boards has no UEFI support and can't boot 
 
 ## Generic machines
 [`machines/generic-aarch64`](./machines/generic-aarch64/) and [`machines/generic-armv7l-hf`](./machines/generic-armv7l-hf/) build images without a bootloader, for boards whose firmware in SPI or eMMC boot partitions already boots UEFI (for example U-Boot with `bootefi` or EDK2). The board specific machines import them.
+
+## CI
+GitHub Actions ([`.github/workflows`](./.github/workflows/)) builds every machine:
+
+- [`build.yml`](./.github/workflows/build.yml) runs on pushes to `main`, on pull requests and by hand. It builds the image and the update package of every machine in `ciMatrix` of `default.nix` and keeps them as artifacts for a few days. Machines with a native aarch64 userspace are built on arm runners, the cross compiled ones on x86.
+- [`release.yml`](./.github/workflows/release.yml) runs on tags `v*`. It builds everything with the tag without the `v` as `system.image.version` and publishes a GitHub release with the images, the update files and one `SHA256SUMS` covering the update files. Run by hand it is a dry run: it builds version `0` and keeps the release files as an artifact.
+
+To release:
+```shell
+git tag v2 && git push origin v2
+```
+
+Release images keep the default `abImage.updateUrl`, so boards do not fetch updates from GitHub by themselves: download the update files and serve them at that URL.
+
+**Warning:** `nixos/custom.nix` is not part of the CI, so the release images have the default login `nixos` / `nixos`, with SSH password logins enabled. Only use them on a trusted network, or build your own images with your password hash or SSH key.

@@ -1,0 +1,157 @@
+# Builds the image and the update package of every machine default.nix lists in ciMatrix and
+# keeps them as artifacts: image-<machine> (the *.img.zst to flash) and update-<machine> (the
+# sysupdate package). Machines with a native aarch64 userspace run on arm runners, the cross
+# compiled ones on x86. Each machine has its own Nix store cache, saved from main only; older
+# entries of the machine are purged, since the repository's caches share 10 GB.
+#
+# release.yml calls it with the version to build. nixos/custom.nix is not in the repository, so
+# without a version the images are built with the defaults.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: system.image.version of the images, empty for the default
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # In a called workflow github.workflow is the caller's name.
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  # Not on main: a cancelled run saves no cache.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Machines
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The action enables flakes and the nix command by default, the empty setting undoes that.
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: |
+            experimental-features =
+
+      - name: Matrix
+        id: matrix
+        run: |
+          matrix=$(nix-instantiate --eval --strict --json -A ciMatrix)
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      # Building serve-updates (shell.nix) runs shellcheck on serve-updates.sh.
+      - name: Check serve-updates
+        run: nix-shell --run 'command -v serve-updates'
+
+  image:
+    name: Image ${{ matrix.machine }}
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      # The purge of the machine's older caches. A caller of this workflow has to grant it.
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
+    env:
+      MACHINE: ${{ matrix.machine }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The x86 runners come with toolchains nothing here uses.
+      - name: Free disk space
+        if: runner.arch == 'X64'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # systemd-repart builds the images in a user namespace, which Ubuntu's AppArmor denies.
+      - name: Allow user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: |
+            experimental-features =
+
+      # "_" ends the machine name, so that no prefix matches another machine's caches
+      # (espressobin, espressobin-ultra).
+      - name: Restore and save the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ matrix.machine }}_${{ hashFiles('nixpkgs.nix', '*.nix', 'machines/**', 'nixos/**') }}
+          restore-prefixes-first-match: nix-${{ matrix.machine }}_
+          # Only from main: elsewhere it would be a cache no tag can read.
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size-linux: 1G
+          purge: ${{ github.ref == 'refs/heads/main' }}
+          purge-prefixes: nix-${{ matrix.machine }}_
+          purge-created: 0
+          purge-primary-key: never
+
+      - name: Set the image version
+        if: inputs.version != ''
+        run: |
+          if ! [[ $VERSION =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
+            echo "::error::invalid image version"
+            exit 1
+          fi
+          printf '{ system.image.version = "%s"; }\n' "$VERSION" > nixos/custom.nix
+
+      # The links are garbage collector roots: the cache step's collection keeps their closures.
+      # The images are compressed and reference nothing, so the system and the compiler, which
+      # cross builds would otherwise rebuild, are linked too.
+      - name: Build
+        run: |
+          nix-build -A "$MACHINE" -o result-image
+          nix-build -A "$MACHINE.config.system.build.sysupdate-package" -o result-update
+          nix-build -A "$MACHINE.config.system.build.toplevel" -o result-system
+          nix-build -A "$MACHINE.pkgs.stdenv.cc" -o result-cc
+
+      - name: Upload the image
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-${{ matrix.machine }}
+          path: result-image/sd-image/*.img.zst
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the update package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: update-${{ matrix.machine }}
+          path: result-update/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

@@ -4,6 +4,7 @@
 # There is also one attribute per machine: `nix-build -A <machine>` builds only its
 # image. Each attribute is the image derivation with pkgs, system and config
 # attached, e.g. -A <machine>.config.system.build.sysupdate-package.
+# The ciMatrix attribute lists the machines and their runners for the CI.
 {
   nixpkgs ? import ./nixpkgs.nix,
 }:
@@ -58,5 +59,17 @@ let
       }
     ]
   ) (builtins.attrNames machines);
+
+  # The build jobs of .github/workflows/build.yml, to be evaluated on x86_64.
+  # Machines with a native aarch64 userspace would need emulation there, so they
+  # run on an arm runner. The others are cross compiled.
+  ciMatrix = map (name: {
+    machine = name;
+    runner =
+      if machines.${name}.config.nixpkgs.buildPlatform.system == "aarch64-linux" then
+        "ubuntu-24.04-arm"
+      else
+        "ubuntu-24.04";
+  }) (builtins.attrNames machines);
 in
-pkgs.linkFarm "nixos-arm-images" entries // machines
+pkgs.linkFarm "nixos-arm-images" entries // machines // { inherit ciMatrix; }
