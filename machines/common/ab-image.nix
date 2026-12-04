@@ -18,8 +18,9 @@
 #   2  ext4 root, holds /slots/nix-store_<version>.raw, loop mounted by the initrd;
 #      grown on first boot by growpart. No partition table is written on the device.
 #
-# Release flow: bump system.image.version, build
-# `-A config.system.build.sysupdate-package` and serve the result at abImage.updateUrl.
+# Release flow: bump system.image.version, `nix-build` (or -A
+# <machine>.config.system.build.sysupdate-package) and serve the update packages at
+# abImage.updateUrl, e.g. with `nix-shell --run serve-updates`.
 { config, pkgs, lib, modulesPath, ... }:
 
 let

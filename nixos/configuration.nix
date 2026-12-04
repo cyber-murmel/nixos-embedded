@@ -24,6 +24,19 @@
   environment.shells = [ "/run/current-system/sw/bin/ash" ];
 
   services = {
+    avahi = {
+      enable = true;
+      # also resolve *.local on the board, e.g. an update server in abImage.updateUrl
+      nssmdns4 = true;
+      publish = {
+        enable = true;
+        addresses = true;
+      };
+    };
+
+    # Avahi owns mDNS (UDP 5353); systemd-resolved is on and would answer as well.
+    resolved.settings.Resolve.MulticastDNS = false;
+
     openssh = {
       enable = true;
       settings.PasswordAuthentication =

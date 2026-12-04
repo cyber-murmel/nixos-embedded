@@ -5,10 +5,9 @@ Nix expressions for building NixOS images for ARM SBCs.
 ```shell
 export \
 MACHINE=raspberry-pi-3 \
-SD_CARD=/dev/sda \
-NIXPKGS_REV=3cd6203 # nixos-26.05-small
+SD_CARD=/dev/sda
 
-nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -A $MACHINE --out-link out-links/$MACHINE
+nix-build -A $MACHINE --out-link out-links/$MACHINE
 ```
 
 ## Building
@@ -19,27 +18,25 @@ Every directory in [machines](./machines/) is an attribute of `default.nix` (exc
 export MACHINE=raspberry-pi-3
 ```
 
-### `nixpkgs` Versions
-Select a [nixpkgs](https://github.com/NixOS/nixpkgs/) version and set the enviroment variable.
+### `nixpkgs` Version
+[`nixpkgs.nix`](./nixpkgs.nix) pins a revision of `nixos-26.05-small`, which the builds and the nix shell use. The comment there says how to update it. To build with another [nixpkgs](https://github.com/NixOS/nixpkgs/) for once, pass it as an argument:
 ```shell
-export NIXPKGS_REV=3cd6203
+nix-build --arg nixpkgs 'fetchTarball "https://github.com/NixOS/nixpkgs/archive/nixos-26.05-small.tar.gz"' -A $MACHINE
 ```
-
-It's recommended to set it to one of the revision hashes from the table below.
-But you can also set it to a branch name like `nixos-26.05-small`.
-
-| ref                | rev       |
-|--------------------|-----------|
-| nixos-26.05-small  | `3cd6203` |
 
 ### Build
 ```shell
-nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -A $MACHINE --out-link out-links/$MACHINE
+nix-build -A $MACHINE --out-link out-links/$MACHINE
 ```
 
-Without `-A`, `nix-build` builds the images of all machines (links `result`, `result-2`, ...).
+Without `-A`, `nix-build` builds all machines into one `result`:
 
-The board specific build commands below omit `-I nixpkgs=...` for brevity. They assume the same nixpkgs as in Build.
+```
+result/images/<machine>/     the image to flash
+result/updates/<image id>/   its update package (UKI, store slot, SHA256SUMS), see Updating
+```
+
+Single parts can be selected with `-A`, e.g. `-A $MACHINE` (the image) or `-A $MACHINE.config.system.build.sysupdate-package` (the update package).
 
 ## Flashing
 Select the correct block device and set the environment variable.
@@ -48,6 +45,8 @@ export SD_CARD=/dev/sda
 sudo chown $UID:$GROUPS $SD_CARD
 zstd -dcf out-links/$MACHINE/sd-image/*.img.zst | dd status=progress bs=1024k iflag=fullblock oflag=direct of=$SD_CARD && sync && eject $SD_CARD
 ```
+
+After a build of all machines, the image is in `result/images/$MACHINE/` instead of `out-links/$MACHINE/sd-image/`.
 
 ## A/B images and OTA updates
 Every machine builds an immutable A/B appliance image, following the [nixcademy design](https://nixcademy.com/posts/immutable-ab-system-partitions-with-nixos-for-ota-updates-with-systemd-sysupdate/) (shared code in [`machines/common/ab-image.nix`](./machines/common/ab-image.nix)):
@@ -59,19 +58,29 @@ Every machine builds an immutable A/B appliance image, following the [nixcademy 
 
 The initial password of `nixos` is `nixos` (serial console or SSH). `users.mutableUsers` is false on the appliance, so a password changed on the device does not persist. Set `users.users.nixos.hashedPassword` or an SSH key in `nixos/custom.nix` instead (see [`custom-template.nix`](./nixos/custom-template.nix)); an SSH key disables SSH password logins. A nixpkgs with systemd-sysupdate support is required (tested with nixos-26.05).
 
+Every board announces itself with Avahi as `<machine>.local`, e.g. `ssh nixos@raspberry-pi-3.local` (override `networking.hostName` in `nixos/custom.nix`). It also resolves `.local` names, so `abImage.updateUrl` can point at one.
+
 Slots are GPT partitions (`20-store-a`, `30-store-b`) on most boards. The Raspberry Pis boot only from MBR disks, so there the slots are files in `/slots` on the root partition (`abImage.slots = "file"`), loop mounted by the initrd.
 
 ### Updating
 1. Set the update server and the new version in `nixos/custom.nix`:
    ```nix
-   abImage.updateUrl = "http://my-server/raspberry-pi-3/";  # default http://updates.lan/<image id>/
+   # default http://updates.lan/<image id>/. custom.nix applies to all machines and has to start with { config, ... }:
+   abImage.updateUrl = "http://my-pc.local:8000/${config.system.image.id}/";
    system.image.version = "2";
    ```
-2. Build the update and serve the resulting directory (UKI, store slot, `SHA256SUMS`) at that URL:
+   The board fetches from the URL built into the image it is running, so set the URL before building the image you flash.
+2. Build everything (or only one update package with `-A`, see [Build](#build)):
    ```shell
-   nix-build -A $MACHINE.config.system.build.sysupdate-package --out-link out-links/$MACHINE-update
+   nix-build
    ```
-3. On the board: `sudo updatectl check && sudo updatectl update && sudo reboot`
+3. Serve `result/updates` on the build computer. The script prints the matching `abImage.updateUrl` line:
+   ```shell
+   nix-shell --run serve-updates                           # port 8000
+   nix-shell --run 'serve-updates -p 8080 result/updates'  # other port or directory
+   ```
+   A firewall on the build computer must allow the port. The `.local` name needs mDNS publishing (e.g. Avahi) on the build computer.
+4. On the board: `sudo updatectl check && sudo updatectl update && sudo reboot`
 
 Updates are manual by default. `abImage.autoUpdate = true;` enables the daily `systemd-sysupdate.timer` (the BPI-R4 Pro has it on). Updates are not signature checked yet (`Verify=no`), so only use this on a trusted network.
 
@@ -107,7 +116,7 @@ nix-build -A rockpro64 --out-link out-links/rockpro64
 Write the image to the eMMC module with a USB eMMC adapter, as in [Flashing](#flashing). Without an adapter, boot this image from microSD and stream it to the eMMC from the host. The eMMC is the `mmcblkN` whose `/sys/block/mmcblkN/device/type` reads `MMC`; the microSD card reads `SD`:
 
 ```shell
-zstd -dc out-links/rockpro64/sd-image/*.img.zst | ssh nixos@rockpro64 sudo dd of=/dev/mmcblkN bs=1M
+zstd -dc out-links/rockpro64/sd-image/*.img.zst | ssh nixos@rockpro64.local sudo dd of=/dev/mmcblkN bs=1M
 ```
 
 Remove the microSD card before rebooting. Both disks carry the same partition and filesystem labels, so with the card inserted the system may mount the wrong one. For the same reason, insert a recovery card only when the eMMC is to be ignored.

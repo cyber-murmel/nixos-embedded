@@ -60,6 +60,7 @@ with lib.kernel;
   CRYPTO_HMAC = yes;
   CRYPTO_SHA256 = yes;
   UNIX = yes;
+  IP_MULTICAST = yes; # mDNS (Avahi)
   IPV6 = yes;
   OVERLAY_FS = yes; # /etc overlay (perlless profile)
   EROFS_FS = yes; # /etc overlay metadata image

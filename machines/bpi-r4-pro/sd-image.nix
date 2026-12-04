@@ -11,7 +11,7 @@
 #               nix-store_<version>   slot A (squashfs)
 #               _empty                slot B, filled by systemd-sysupdate
 #               root        ext4, grows to fill the card on first boot
-{ config, pkgs, lib, bpi, ... }:
+{ config, pkgs, bpi, ... }:
 
 let
   inherit (config.image) baseName;
@@ -94,10 +94,7 @@ in
 
   system.image.id = "nixos-bpi-r4-pro";
 
-  abImage = {
-    updateUrl = lib.mkDefault "http://updates.lan/bpi-r4-pro/";
-    autoUpdate = true;
-  };
+  abImage.autoUpdate = true;
 
   # The firmware area replaces the placeholder partition.
   system.build.sdImage = sdImage;

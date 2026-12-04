@@ -1,10 +1,10 @@
-{ config, pkgs, lib, ... }:
+{ config, pkgs, lib, modulesPath, ... }:
 
 with lib;
 {
   imports = [
-    <nixpkgs/nixos/modules/profiles/headless.nix>
-    <nixpkgs/nixos/modules/profiles/perlless.nix>
+    (modulesPath + "/profiles/headless.nix")
+    (modulesPath + "/profiles/perlless.nix")
   ];
 
   environment = {
