@@ -256,10 +256,21 @@ in
               InstancesMax = 2;
               MatchPattern = [ "${name}_@v.efi" ];
               Mode = "0444";
-              Path = "/EFI/Linux";
-              PathRelativeTo = "boot";
               Type = "regular-file";
-            };
+            }
+            // (
+              if partitionSlots then
+                {
+                  Path = "/EFI/Linux";
+                  PathRelativeTo = "boot";
+                }
+              else
+                {
+                  # systemd accepts an MBR partition as $BOOT only with type 0xef,
+                  # but the Pi firmware needs FAT (0x0c), so name the ESP mount directly.
+                  Path = "/boot/EFI/Linux";
+                }
+            );
             inherit Transfer;
           };
         };
