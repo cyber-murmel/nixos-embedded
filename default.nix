@@ -4,5 +4,5 @@ let
   };
 in
 nixos.config.system.build.sdImage // {
-  inherit (nixos) pkgs system config pkgs_src;
+  inherit (nixos) pkgs system config;
 }

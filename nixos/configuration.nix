@@ -1,52 +1,37 @@
-{ config, pkgs, lib, ... }:
+{ config, lib, ... }:
 {
   imports = [
     ./minification.nix
+    ./appliance.nix
   ]
-  ++ lib.optionals (builtins.pathExists ./hardware-configuration.nix) [ ./hardware-configuration.nix ]
   ++ lib.optionals (builtins.pathExists ./custom.nix) [ ./custom.nix ];
 
-  boot.loader.grub.enable = false;
-
-  environment.systemPackages = with pkgs; [
-    screen
-    vim
-    htop
-    bottom
-  ];
-
   users = {
-    extraUsers.nixos = {
+    users.nixos = {
       isNormalUser = true;
-      initialPassword = "nixos";
-      extraGroups = [ "wheel" "video" "input" "dialout" "gpio" "i2c" "plugdev" ];
+      # Default login until nixos/custom.nix sets a password hash (an
+      # initialPassword would override it on the immutable appliance).
+      initialPassword = lib.mkIf (
+        config.users.users.nixos.hashedPassword == null
+        && config.users.users.nixos.hashedPasswordFile == null
+      ) "nixos";
+      # sudo for updatectl; busybox ash as login shell (no bashInteractive)
+      extraGroups = [ "wheel" ];
+      shell = "/run/current-system/sw/bin/ash";
     };
   };
 
-  # needed for nixops
-  security.sudo.wheelNeedsPassword = false;
-  nix.settings.trusted-users = [ "nixos" ];
-
-  networking.wireless = {
-    enable = true;
-    userControlled.enable = true;
-  };
+  environment.shells = [ "/run/current-system/sw/bin/ash" ];
 
   services = {
-    # getty.autologinUser = "nixos";
     openssh = {
       enable = true;
-      passwordAuthentication = if config.users.extraUsers.nixos.openssh.authorizedKeys.keys == [ ] then true else false;
-      # forwardX11 = true;
+      settings.PasswordAuthentication =
+        config.users.users.nixos.openssh.authorizedKeys.keys == [ ]
+        && config.users.users.nixos.openssh.authorizedKeys.keyFiles == [ ];
     };
   };
 
-  fileSystems = {
-    "/" = {
-      device = "/dev/disk/by-label/NIXOS_SD";
-      fsType = "ext4";
-    };
-  };
-
-  system.stateVersion = "nixos-${lib.versions.major lib.version}.${lib.versions.minor lib.version}";
+  # Must stay fixed; do not follow the nixpkgs release.
+  system.stateVersion = "26.05";
 }

@@ -6,7 +6,7 @@ Nix expressions for building NixOS images for ARM SBCs.
 export \
 MACHINE=raspberry-pi-3 \
 SD_CARD=/dev/sda \
-NIXPKGS_REV=ea4c80b
+NIXPKGS_REV=3cd6203 # nixos-26.05-small
 
 nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE --out-link out-links/$MACHINE
 ```
@@ -22,49 +22,154 @@ export MACHINE=raspberry-pi-3
 ### `nixpkgs` Versions
 Select a [nixpkgs](https://github.com/NixOS/nixpkgs/) version and set the enviroment variable.
 ```shell
-export NIXPKGS_REV=ea4c80b
+export NIXPKGS_REV=3cd6203
 ```
 
 It's recommended to set it to one of the revision hashes from the table below.
-But you can also set it to a branch name like `nixos-23.05`.
+But you can also set it to a branch name like `nixos-26.05-small`.
 
-| ref         | rev       | date       |
-|-------------|-----------|------------|
-| nixos-22.11 | `ea4c80b` | 2023-09-10 |
-| nixos-23.05 | `c99004f` | 2023-07-06 |
-| nixos-23.05 | `da5adce` | 2023-09-06 |
-| nixos-23.05 | `32dcb45f66c0487e92db8303a798ebc548cadedc` | 2023-10-03 |
+| ref                | rev       |
+|--------------------|-----------|
+| nixos-26.05-small  | `3cd6203` |
 
 ### Build
 ```shell
 nix-build -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE --out-link out-links/$MACHINE
 ```
 
+The board specific build commands below omit `-I nixpkgs=...` for brevity. They assume the same nixpkgs as in Build.
+
 ## Flashing
 Select the correct block device and set the environment variable.
 ```shell
 export SD_CARD=/dev/sda
-sudo sh -c "zstd -dcf out-links/$MACHINE/sd-image/*.img.zst | dd status=progress bs=64k iflag=fullblock oflag=direct of=$SD_CARD && sync && eject $SD_CARD"
+sudo chown $UID:$GROUPS $SD_CARD
+zstd -dcf out-links/$MACHINE/sd-image/*.img.zst | dd status=progress bs=1024k iflag=fullblock oflag=direct of=$SD_CARD && sync && eject $SD_CARD
 ```
 
-## Deployment
-For deploying new images without reflashing, you can use [NixOps](https://github.com/NixOS/nixops).
+## A/B images and OTA updates
+Every machine builds an immutable A/B appliance image, following the [nixcademy design](https://nixcademy.com/posts/immutable-ab-system-partitions-with-nixos-for-ota-updates-with-systemd-sysupdate/) (shared code in [`machines/common/ab-image.nix`](./machines/common/ab-image.nix)):
+
+- The board's U-Boot boots systemd-boot through UEFI, which starts a unified kernel image (UKI) from the FAT `ESP` partition.
+- `/nix/store` is a read-only squashfs slot named `nix-store_<version>`. The UKI of each version pins its own slot, so an update writes the inactive slot and a new UKI, and the next boot switches over. systemd-boot keeps the previous UKI as a fallback entry.
+- `/` is a small ext4 partition for state. It grows to fill the card on first boot.
+- The system has no nix, no perl and no bash login shell: busybox provides the command line tools, systemd the rest ([`nixos/minification.nix`](./nixos/minification.nix)).
+
+The initial password of `nixos` is `nixos` (serial console or SSH). `users.mutableUsers` is false on the appliance, so a password changed on the device does not persist. Set `users.users.nixos.hashedPassword` or an SSH key in `nixos/custom.nix` instead (see [`custom-template.nix`](./nixos/custom-template.nix)); an SSH key disables SSH password logins. A nixpkgs with systemd-sysupdate support is required (tested with nixos-26.05).
+
+Slots are GPT partitions (`20-store-a`, `30-store-b`) on most boards. The Raspberry Pis boot only from MBR disks, so there the slots are files in `/slots` on the root partition (`abImage.slots = "file"`), loop mounted by the initrd.
+
+### Updating
+1. Set the update server and the new version in `nixos/custom.nix`:
+   ```nix
+   abImage.updateUrl = "http://my-server/raspberry-pi-3/";  # default http://updates.lan/<image id>/
+   system.image.version = "2";
+   ```
+2. Build the update and serve the resulting directory (UKI, store slot, `SHA256SUMS`) at that URL:
+   ```shell
+   nix-build -I machine=machines/$MACHINE -A config.system.build.sysupdate-package --out-link out-links/$MACHINE-update
+   ```
+3. On the board: `sudo updatectl check && sudo updatectl update && sudo reboot`
+
+Updates are manual by default. `abImage.autoUpdate = true;` enables the daily `systemd-sysupdate.timer` (the BPI-R4 Pro has it on). Updates are not signature checked yet (`Verify=no`), so only use this on a trusted network.
+
+Kernel and bootloader updates come with the UKI. U-Boot and other firmware in raw disk areas or SPI flash are not updated.
+
+## Banana Pi BPI-R4 Pro 8X
+[`machines/bpi-r4-pro`](./machines/bpi-r4-pro/) builds a microSD image. Kernel, U-Boot and ATF are cross compiled. The rest of the system is a native aarch64 build, so the build machine needs aarch64 binfmt emulation (`boot.binfmt.emulatedSystems`).
 
 ```shell
-nix-shell -p nixopsUnstable
-```
-Since stable NixOps reuqires Python2, we use the unstable version.
-```shell
-[nix-shell:~]$ nixops --version
-NixOps 2.0.0-pre-fc9b55c
+nix-build -I machine=machines/bpi-r4-pro --out-link out-links/bpi-r4-pro
 ```
 
-### Create
+Flash it as described under [Flashing](#flashing) (at least an 8 GB card), set the boot switch to SD and connect to the USB-C debug port with `picocom -b 115200 /dev/ttyACM0`.
+
+The bootloader prints `EMI: DDR4 4BG mode` and `DRAM: 8 GiB`, then runs `bootflow scan -lb`. If that fails it falls back to the boot menu.
+
+## Libre Computer ROC-RK3328-CC
+[`machines/roc-rk3328-cc`](./machines/roc-rk3328-cc/) builds a microSD image for the ROC-RK3328-CC ("Renegade", V1.1-A). U-Boot (`roc-cc-rk3328_defconfig`) is built from source and written to sector 64 of the image.
+
 ```shell
-IP=10.0.0.33 nixops create -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE -d machine
+nix-build -I machine=machines/roc-rk3328-cc --out-link out-links/roc-rk3328-cc
 ```
 
-### Deploy
+Flash it as described under [Flashing](#flashing). The serial console runs at 1.5 Mbaud: `picocom -b 1500000 /dev/ttyUSB0`.
+
+## Pine64 RockPro64
+[`machines/rockpro64`](./machines/rockpro64/) builds an image for the RockPro64 (RK3399) that boots from the eMMC module. U-Boot (`rockpro64-rk3399_defconfig`, with TF-A) is built from source and written to sector 64 of the image.
+
 ```shell
-IP=10.0.0.33 nixops deploy -I nixpkgs="https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" -I machine=machines/$MACHINE
+nix-build -I machine=machines/rockpro64 --out-link out-links/rockpro64
 ```
+
+Write the image to the eMMC module with a USB eMMC adapter, as in [Flashing](#flashing). Without an adapter, boot this image from microSD and stream it to the eMMC from the host. The eMMC is the `mmcblkN` whose `/sys/block/mmcblkN/device/type` reads `MMC`; the microSD card reads `SD`:
+
+```shell
+zstd -dc out-links/rockpro64/sd-image/*.img.zst | ssh nixos@rockpro64 sudo dd of=/dev/mmcblkN bs=1M
+```
+
+Remove the microSD card before rebooting. Both disks carry the same partition and filesystem labels, so with the card inserted the system may mount the wrong one. For the same reason, insert a recovery card only when the eMMC is to be ignored.
+
+The serial console runs at 1.5 Mbaud: `picocom -b 1500000 /dev/ttyUSB0`.
+
+The boot ROM tries SPI NOR first, then eMMC, then microSD. A bootloader in the SPI flash therefore takes priority over the eMMC. Erase it from the SPI U-Boot prompt (`sf probe; sf erase 0 400000`) or keep it empty.
+
+The image selects `rockchip/rk3399-rockpro64.dtb`. If Ethernet, audio or USB misbehave on your board revision, try `rk3399-rockpro64-v2.dtb` in [`hardware-configuration.nix`](./machines/rockpro64/hardware-configuration.nix).
+
+## Globalscale ESPRESSObin / ESPRESSObin Ultra
+[`machines/espressobin`](./machines/espressobin/) and [`machines/espressobin-ultra`](./machines/espressobin-ultra/) build microSD images for the Marvell Armada 3720 boards.
+
+```shell
+nix-build -I machine=machines/espressobin --out-link out-links/espressobin
+nix-build -I machine=machines/espressobin-ultra --out-link out-links/espressobin-ultra
+```
+
+The Armada 3720 can't boot from microSD; it starts the bootloader in its SPI NOR flash. The images therefore carry a from-source bootloader (TF-A + Marvell DDR init + mainline U-Boot) as files on the FAT `ESP` partition (partition 1), to be written to SPI once. Mainline U-Boot then boots systemd-boot from the SD card through UEFI. The UKI carries the DTBs of all ESPRESSObin variants (v5/v7, with/without eMMC), and systemd-stub picks the one matching the board U-Boot reports. To build only the bootloader images:
+
+```shell
+nix-build -I machine=machines/espressobin -E '(import ./default.nix).config.system.build.firmware'
+```
+
+The DDR init must match the board's RAM; a wrong image leaves the board unbootable until UART recovery. The ESPRESSObin image ships one file per RAM configuration (the Ultra image has a single `flash-image.bin`):
+
+| File | Board | RAM |
+|---|---|---|
+| `flash-image-ddr3-1g-1cs.bin` | v5 and older | DDR3 1 GB, 1 chip select |
+| `flash-image-ddr3-1g-2cs.bin` | v5 and older | DDR3 1 GB, 2 chip selects |
+| `flash-image-ddr3-2g.bin` | v5 and older | DDR3 2 GB |
+| `flash-image-ddr4-1g.bin` | v7 | DDR4 1 GB |
+| `flash-image-ddr4-2g.bin` | v7 | DDR4 2 GB |
+| `flash-image.bin` (Ultra image) | Ultra | DDR4 1 GB |
+
+All images run the CPU at 800 MHz (`CPU_800_DDR_800`), which every chip grade supports; pass `clocks` to `mkFlashImage` in [`machines/espressobin/firmware.nix`](./machines/espressobin/firmware.nix) for faster parts.
+
+Flash the SD card, insert it and open the serial console (`picocom -b 115200 /dev/ttyUSB0`), then stop autoboot and:
+
+```
+# 1. the MAC addresses live only in the U-Boot environment: note them down
+printenv ethaddr eth1addr eth2addr eth3addr
+# 2. write the image matching your RAM from the SD card's first partition to SPI
+bubt flash-image-ddr4-1g.bin spi mmc      # Ultra: bubt flash-image.bin spi mmc
+# 3. reset to the new U-Boot, restore its default environment and the MAC addresses
+reset
+env default -a
+setenv ethaddr xx:xx:xx:xx:xx:xx          # likewise eth1addr ... eth3addr
+saveenv
+boot
+```
+
+If `bubt` can't find the file, check `mmc list`: it reads from the MMC device U-Boot keeps its environment on. If the board doesn't come up afterwards, recover it over UART, as described in the [ESPRESSObin wiki](http://wiki.espressobin.net/tiki-index.php?page=Bootloader+recovery+via+UART+-+v7).
+
+The vendor U-Boot that ships on older boards has no UEFI support and can't boot these images; flash the new bootloader first.
+
+## NXP i.MX93 EVK
+[`machines/imx93-evk`](./machines/imx93-evk/) writes the NXP boot container (`flash.bin`) at 32 KiB of the image, in front of the first partition. Set the boot switches to SD and use the console at 115200 baud (`ttyLP0`).
+
+## Wandboard
+[`machines/wandboard`](./machines/wandboard/) (i.MX6, armv7l). The boot ROM reads U-Boot SPL at 1 KiB, where a GPT normally keeps its partition entries. The build therefore moves the GPT entry array to sector 2016, behind SPL (1 KiB) and `u-boot.img` (69 KiB). Repartitioning the card with other tools may move the entries back and overwrite the bootloader. The kernel is cross compiled from `imx_v6_v7_defconfig` and trimmed to this board (see [`linux.nix`](./machines/wandboard/linux.nix)).
+
+## Raspberry Pi 3 / Zero W
+[`machines/raspberry-pi-3`](./machines/raspberry-pi-3/) (aarch64, also Pi 3 B+, CM3 and Zero 2 W) and [`machines/raspberry-pi-zero-w`](./machines/raspberry-pi-zero-w/) (armv6l). The first partition holds the Pi firmware, `config.txt` and U-Boot, which the firmware starts as its kernel (`kernel=u-boot.bin`). Edit `raspberryPi.configTxt` for firmware settings. The store slots are files, see [A/B images](#ab-images-and-ota-updates). The serial console is on the GPIO header at 115200 baud. The Zero W kernel is trimmed to the board (see [`linux.nix`](./machines/raspberry-pi-zero-w/linux.nix)). On-board Wi-Fi and Bluetooth are supported on both: the firmware is included, BlueZ (`bluetoothctl`) runs and `wpa_supplicant` is enabled, so add your networks under `networking.wireless.networks` in `nixos/custom.nix` (see `nixos/custom-template.nix`).
+
+## Generic machines
+[`machines/generic-aarch64`](./machines/generic-aarch64/) and [`machines/generic-armv7l-hf`](./machines/generic-armv7l-hf/) build images without a bootloader, for boards whose firmware in SPI or eMMC boot partitions already boots UEFI (for example U-Boot with `bootefi` or EDK2). The board specific machines import them.
