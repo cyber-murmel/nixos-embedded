@@ -9,7 +9,7 @@ usage() {
   exit 1
 }
 
-port=8000 # 80 needs root
+port=4142 # hexadecimal for "AB"
 while getopts p: opt; do
   case $opt in
     p) port=$OPTARG ;;

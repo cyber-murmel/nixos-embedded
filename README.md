@@ -43,7 +43,7 @@ Select the correct block device and set the environment variable.
 ```shell
 export SD_CARD=/dev/sda
 sudo chown $UID:$GROUPS $SD_CARD
-zstd -dcf out-links/$MACHINE/sd-image/*.img.zst | dd status=progress bs=1024k iflag=fullblock oflag=direct of=$SD_CARD && sync && eject $SD_CARD
+zstd -dcf out-links/$MACHINE/sd-image/*.img.zst | dd status=progress bs=4M conv=fsync iflag=fullblock oflag=direct of=$SD_CARD && sync && eject $SD_CARD
 ```
 
 After a build of all machines, the image is in `result/images/$MACHINE/` instead of `out-links/$MACHINE/sd-image/`.
@@ -66,7 +66,7 @@ Slots are GPT partitions (`20-store-a`, `30-store-b`) on most boards. The Raspbe
 1. Set the update server and the new version in `nixos/custom.nix`:
    ```nix
    # default http://updates.lan/<image id>/. custom.nix applies to all machines and has to start with { config, ... }:
-   abImage.updateUrl = "http://my-pc.local:8000/${config.system.image.id}/";
+   abImage.updateUrl = "http://my-pc.local:4142/${config.system.image.id}/";
    system.image.version = "2";
    ```
    The board fetches from the URL built into the image it is running, so set the URL before building the image you flash.
@@ -76,7 +76,7 @@ Slots are GPT partitions (`20-store-a`, `30-store-b`) on most boards. The Raspbe
    ```
 3. Serve `result/updates` on the build computer. The script prints the matching `abImage.updateUrl` line:
    ```shell
-   nix-shell --run serve-updates                           # port 8000
+   nix-shell --run serve-updates                           # port 4142
    nix-shell --run 'serve-updates -p 8080 result/updates'  # other port or directory
    ```
    A firewall on the build computer must allow the port. The `.local` name needs mDNS publishing (e.g. Avahi) on the build computer.
