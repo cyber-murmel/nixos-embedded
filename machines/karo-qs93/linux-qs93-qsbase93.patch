@@ -1,0 +1,66 @@
+QS93-5210 on QSBASE93: enable the microSD slot (usdhc3 on the SD3 pads with card
+detect, as in the Ka-Ro U-Boot DTS; the SD2 pads belong to the Ethernet PHY).
+Disable the eMMC (usdhc1): the A/B image finds its partitions by label and
+systemd-repart and systemd-sysupdate write to them, so a second disk with such
+labels must not appear. The eMMC keeps the factory firmware.
+
+--- a/arch/arm64/boot/dts/freescale/imx93-qs93-5210.dts
++++ b/arch/arm64/boot/dts/freescale/imx93-qs93-5210.dts
+@@ -176,7 +176,7 @@
+ 	status = "okay";
+ };
+ 
+-&usdhc1 { /* eMMC */
++&usdhc1 { /* eMMC: keeps the factory firmware, not used by this image */
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pinctrl_usdhc1>;
+ 	vmmc-supply = <&reg_vdd_3v3>;
+@@ -184,18 +184,20 @@
+ 	bus-width = <8>;
+ 	no-1-8-v;
+ 	non-removable;
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &usdhc3 {
+ 	pinctrl-names = "default";
+-	pinctrl-0 = <&pinctrl_usdhc3>;
++	pinctrl-0 = <&pinctrl_usdhc3>, <&pinctrl_usdhc3_cd>;
++	cd-gpios = <&gpio3 6 GPIO_ACTIVE_LOW>;
+ 	vmmc-supply = <&reg_vdd_3v3>;
+ 	vqmmc-supply = <&reg_vdd_3v3>;
+ 	bus-width = <4>;
+ 	no-1-8-v;
+ 	no-sdio;
+ 	no-mmc;
++	status = "okay";
+ };
+ 
+ &wdog3 {
+@@ -400,18 +402,18 @@
+ 
+ 	pinctrl_usdhc3: usdhc3grp {
+ 		fsl,pins = <
+-			MX93_PAD_SD2_CLK__USDHC2_CLK				0x01fe
+-			MX93_PAD_SD2_CMD__USDHC2_CMD				0x3fe
+-			MX93_PAD_SD2_DATA0__USDHC2_DATA0			0x3fe
+-			MX93_PAD_SD2_DATA1__USDHC2_DATA1			0x3fe
+-			MX93_PAD_SD2_DATA2__USDHC2_DATA2			0x3fe
+-			MX93_PAD_SD2_DATA3__USDHC2_DATA3			0x3fe
++			MX93_PAD_SD3_CLK__USDHC3_CLK				0x17fe
++			MX93_PAD_SD3_CMD__USDHC3_CMD				0x13fe
++			MX93_PAD_SD3_DATA0__USDHC3_DATA0			0x13fe
++			MX93_PAD_SD3_DATA1__USDHC3_DATA1			0x13fe
++			MX93_PAD_SD3_DATA2__USDHC3_DATA2			0x13fe
++			MX93_PAD_SD3_DATA3__USDHC3_DATA3			0x13fe
+ 		>;
+ 	};
+ 
+ 	pinctrl_usdhc3_cd: usdhc3-cdgrp {
+ 		fsl,pins = <
+-			MX93_PAD_SD2_DATA3__GPIO3_IO06				0x200
++			MX93_PAD_SD2_DATA3__GPIO3_IO06				0x1200
+ 		>;
+ 	};
+ };

@@ -98,7 +98,7 @@ Flash it as described under [Flashing](#flashing) (at least an 8 GB card), set t
 The bootloader prints `EMI: DDR4 4BG mode` and `DRAM: 8 GiB`, then runs `bootflow scan -lb`. If that fails it falls back to the boot menu.
 
 ## Libre Computer ROC-RK3328-CC
-[`machines/roc-rk3328-cc`](./machines/roc-rk3328-cc/) builds a microSD image for the ROC-RK3328-CC ("Renegade", V1.1-A). U-Boot (`roc-cc-rk3328_defconfig`) is built from source and written to sector 64 of the image.
+[`machines/roc-rk3328-cc`](./machines/roc-rk3328-cc/) builds a microSD image for the ROC-RK3328-CC ("Renegade", V1.1-A). U-Boot (`roc-cc-rk3328_defconfig`) is built from source and written to sector 64 of the image. Tested on hardware: it boots from microSD and is reachable as `roc-rk3328-cc.local`.
 
 ```shell
 nix-build -A roc-rk3328-cc --out-link out-links/roc-rk3328-cc
@@ -175,6 +175,25 @@ The vendor U-Boot that ships on older boards has no UEFI support and can't boot 
 
 ## NXP i.MX93 EVK
 [`machines/imx93-evk`](./machines/imx93-evk/) writes the NXP boot container (`flash.bin`) at 32 KiB of the image, in front of the first partition. Set the boot switches to SD and use the console at 115200 baud (`ttyLP0`).
+
+## Ka-Ro QS93-5210 (i.MX93)
+[`machines/karo-qs93`](./machines/karo-qs93/) (Ka-Ro Electronics QS93-5210, NXP i.MX93, 1 GiB, on the QSBASE93 baseboard). The eMMC is never modified: it keeps the factory U-Boot and Linux. The image goes on a microSD card (see [Flashing](#flashing)). The factory U-Boot cannot boot UEFI, and reads only ext4, so it reads a second U-Boot (Ka-Ro's, with UEFI enabled, [`u-boot.nix`](./machines/karo-qs93/u-boot.nix)) raw from the card, where the image holds it at 1 MiB in front of the `ESP` partition. The second U-Boot then starts systemd-boot from the `ESP`. The second U-Boot keeps its environment in memory only, and both it and Linux have the eMMC disabled in their device trees. Linux is Ka-Ro's 6.6 kernel ([`linux.nix`](./machines/karo-qs93/linux.nix)) with the microSD slot enabled ([`linux-qs93-qsbase93.patch`](./machines/karo-qs93/linux-qs93-qsbase93.patch)) and one device tree which has the Ka-Ro overlays for the Ethernet ports and the GPU merged in.
+
+Insert the card, connect the console (115200 baud, `ttyLP0`), reset the board, stop the autoboot of the factory U-Boot with a key and type:
+
+```shell
+mmc dev 1
+mmc read 0x80200000 0x800 0x1000
+dcache off
+icache flush
+go 0x80200000
+```
+
+`mmc 1` is the microSD card. The read covers the whole 2 MiB bootloader area (`0x1000` sectors from sector `0x800`). `dcache off` writes the loaded program to memory and turns the MMU off, which the second U-Boot needs; flushing the cache alone is not enough. After a 2 s delay the second U-Boot starts systemd-boot. Do not use `saveenv`: it would write to the eMMC.
+
+**This board does not boot the image unattended.** Every reboot (an OTA update, `reboot`, a reset, a power cycle, a crash) ends in Ka-Ro's U-Boot in the eMMC, which boots the factory system or stops at its prompt, and someone has to type the commands above on the serial console. There is also no automatic fallback: if a new version does not boot, select the previous entry in the systemd-boot menu by hand. Updates do not replace the second U-Boot on the card.
+
+Tested on hardware: the factory U-Boot starts the second U-Boot from microSD, and NixOS boots. The firmware of the module has no OP-TEE, so the second U-Boot reserves no memory for it.
 
 ## Wandboard
 [`machines/wandboard`](./machines/wandboard/) (i.MX6, armv7l). The boot ROM reads U-Boot SPL at 1 KiB, where a GPT normally keeps its partition entries. The build therefore moves the GPT entry array to sector 2016, behind SPL (1 KiB) and `u-boot.img` (69 KiB). Repartitioning the card with other tools may move the entries back and overwrite the bootloader. The kernel is cross compiled from `imx_v6_v7_defconfig` and trimmed to this board (see [`linux.nix`](./machines/wandboard/linux.nix)).

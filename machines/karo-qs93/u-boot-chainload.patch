@@ -1,0 +1,74 @@
+The vendor U-Boot of the Ka-Ro QS93-5210, made safe to enter with `go` from the
+factory U-Boot: invalidate the instruction cache on entry and after relocation
+(without this it hangs or faults after "DRAM:"), do not take the go arguments for
+the boot arguments of TF-A, do not load a DTB from the eMMC, and disable the eMMC
+controller.
+
+No OP-TEE: the factory U-Boot sees one DRAM bank of the full 1 GiB (TF-A passes
+it no carveout), only BL31 announces itself at boot, and OPTEE_SMC_CALLS_UID is
+answered with "unknown function".
+
+--- a/arch/arm/dts/imx93-qs93-5210-qsbase93.dts
++++ b/arch/arm/dts/imx93-qs93-5210-qsbase93.dts
+@@ -116,3 +116,8 @@
+ 		>;
+ 	};
+ };
++
++/* chainloaded from the vendor U-Boot: never touch the eMMC */
++&usdhc1 {
++	status = "disabled";
++};
+--- a/arch/arm/lib/relocate_64.S
++++ b/arch/arm/lib/relocate_64.S
+@@ -77,6 +77,15 @@
+ 	b.lo	fixloop
+ 
+ relocate_done:
++	/*
++	 * Entered with `go` from another U-Boot, the instruction cache holds
++	 * instructions of that one for the top of DRAM, where this one has just
++	 * been copied to. Invalidate it also while the data cache is off.
++	 */
++	dsb	sy
++	ic	iallu
++	dsb	sy
++	isb
+ 	switch_el x1, 3f, 2f, 1f
+ 	bl	hang
+ 3:	mrs	x0, sctlr_el3
+--- a/arch/arm/mach-imx/imx9/lowlevel_init.S
++++ b/arch/arm/mach-imx/imx9/lowlevel_init.S
+@@ -17,10 +17,15 @@
+ .global save_boot_params
+ save_boot_params:
+ #ifndef CONFIG_SPL_BUILD
+-	/* The firmware provided ATAG/FDT address can be found in r2/x0 */
+-	adr	x0, rom_pointer
+-	stp	x1, x2, [x0], #16
+-	stp	x3, x4, [x0], #16
++	/*
++	 * Chainloaded with `go` from another U-Boot: drop what it left in the
++	 * instruction cache. x0..x4 are the arguments of `go`, not those of
++	 * TF-A, so rom_pointer stays zero, which means no OP-TEE: the firmware
++	 * of this board has none.
++	 */
++	ic	iallu
++	dsb	sy
++	isb
+ #endif
+ 	/* Returns */
+ 	b	save_boot_params_ret
+--- a/board/karo/imx93/tx93.c
++++ b/board/karo/imx93/tx93.c
+@@ -138,8 +138,8 @@
+ 		clear_ctrlc();
+ 		return 0;
+ 	}
+-	if (IS_ENABLED(CONFIG_KARO_UBOOT_MFG))
+-		return 0;
++	/* chainloaded for UEFI boot: no vendor DTB to load from the eMMC */
++	return 0;
+ 
+ 	fdt_file = env_get("fdt_file");
+ 	ret = karo_load_fdt(fdt_file ?: CONFIG_DEFAULT_FDT_FILE);
