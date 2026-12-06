@@ -216,5 +216,10 @@ git tag v2 && git push origin v2
 ```
 
 Release images keep the default `abImage.updateUrl`, so boards do not fetch updates from GitHub by themselves: download the update files and serve them at that URL.
+## Roles
+Roles are reusable sets of packages and services in [`roles/`](./roles/). A machine picks its roles in `machines/<name>/roles.nix` (`{ roles = [ "zephyr-hil" ]; }`), `nixos/custom.nix` can add more. Machines without a `roles.nix` are not changed. Available roles:
+
+- [`zephyr-hil`](./roles/zephyr-hil/README.md): a Zephyr hardware-in-the-loop runner with debug probe and flashing tools, USB/IP over SSH, serial and GDB ports on localhost, and optional GitHub, Forgejo and GitLab CI runners. Used by the ROC-RK3328-CC.
+
 
 **Warning:** `nixos/custom.nix` is not part of the CI, so the release images have the default login `nixos` / `nixos`, with SSH password logins enabled. Only use them on a trusted network, or build your own images with your password hash or SSH key.

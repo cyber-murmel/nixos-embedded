@@ -109,7 +109,7 @@ jobs:
       - name: Restore and save the Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ matrix.machine }}_${{ hashFiles('nixpkgs.nix', '*.nix', 'machines/**', 'nixos/**') }}
+          primary-key: nix-${{ matrix.machine }}_${{ hashFiles('nixpkgs.nix', '*.nix', 'machines/**', 'nixos/**', 'roles/**') }}
           restore-prefixes-first-match: nix-${{ matrix.machine }}_
           # Only from main: elsewhere it would be a cache no tag can read.
           save: ${{ github.ref == 'refs/heads/main' }}

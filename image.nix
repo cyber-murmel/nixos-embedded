@@ -9,5 +9,7 @@ machine:
     (machine + "/sd-image.nix")
     (machine + "/hardware-configuration.nix")
     ./nixos/configuration.nix
-  ];
+    ./roles
+  ]
+  ++ lib.optionals (builtins.pathExists (machine + "/roles.nix")) [ (machine + "/roles.nix") ];
 }
