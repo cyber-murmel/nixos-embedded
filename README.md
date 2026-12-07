@@ -1,5 +1,5 @@
-# NixOS ARM
-Nix expressions for building NixOS images for ARM SBCs.
+# NixOS Embedded
+Nix expressions for building NixOS images for embedded applications.
 
 ## TL;DR
 ```shell
