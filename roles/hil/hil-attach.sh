@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Client side of the zephyr-hil role, runs on your PC (needs ssh and usbip; sudo only
+# Client side of the hil role, runs on your PC (needs ssh and usbip; sudo only
 # if you are not set up for sudo-less use, see below).
 #
 #   hil-attach.sh <host> list                list the devices the runner exports

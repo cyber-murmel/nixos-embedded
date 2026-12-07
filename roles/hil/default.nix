@@ -1,5 +1,5 @@
-# Role zephyr-hil: the board is a Zephyr hardware-in-the-loop runner. Devices under test
-# are plugged into it and reached remotely, see README.md.
+# Role hardware-in-the-loop runner/proxy. Devices under test are plugged into it and reached remotely,
+# see README.md
 {
   config,
   lib,
@@ -7,8 +7,8 @@
   ...
 }:
 let
-  cfg = config.roleConfig.zephyr-hil;
-  enabled = builtins.elem "zephyr-hil" config.roles;
+  cfg = config.roleConfig.hil;
+  enabled = builtins.elem "hil" config.roles;
   inherit (lib) mkOption mkEnableOption types;
 
   usbip = config.boot.kernelPackages.usbip;
@@ -181,7 +181,7 @@ let
   };
 in
 {
-  options.roleConfig.zephyr-hil = {
+  options.roleConfig.hil = {
     usbNetworks = mkOption {
       default = { };
       description = ''
@@ -315,7 +315,7 @@ in
         };
         extraLabels = mkOption {
           type = types.listOf types.str;
-          default = [ "zephyr-hil" ];
+          default = [ "hil" ];
           description = "Labels besides the default ones.";
         };
       };
@@ -340,7 +340,7 @@ in
         };
         labels = mkOption {
           type = types.listOf types.str;
-          default = [ "zephyr-hil:host" ];
+          default = [ "hil:host" ];
           description = "Runner labels, host executor.";
         };
       };
@@ -384,6 +384,7 @@ in
             vendors = [
               "0403" # FTDI
               "0483" # STMicroelectronics (ST-Link)
+              "0bda" # Realtek (RTL88xx Wi-Fi sticks for the rtl88xx SDR work)
               "0d28" # Arm DAPLink
               "10c4" # Silicon Labs CP210x
               "1366" # SEGGER J-Link
@@ -391,6 +392,7 @@ in
               "1915" # Nordic
               "1d50" # Black Magic Probe
               "1fc9" # NXP
+              "2357" # TP-Link (Archer T4U v3, RTL8812BU)
               "2e8a" # Raspberry Pi (Picoprobe, RP2040)
               "303a" # Espressif
               "c251" # Keil
@@ -425,11 +427,11 @@ in
           [
             {
               assertion = lib.length ports == lib.length (lib.unique ports);
-              message = "zephyr-hil: TCP port clash between usbipd (3240), serialPorts (port and port + 1) and gdbServers.";
+              message = "hil: TCP port clash between usbipd (3240), serialPorts (port and port + 1) and gdbServers.";
             }
             {
               assertion = lib.all (p: p <= 65535) ports;
-              message = "zephyr-hil: a serialPorts port + 1 or another port is above 65535.";
+              message = "hil: a serialPorts port + 1 or another port is above 65535.";
             }
           ];
 

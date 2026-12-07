@@ -2,7 +2,7 @@
 #
 # Every directory under roles/ with a default.nix is a role. A machine lists its roles in
 # machines/<name>/roles.nix (optional), nixos/custom.nix can add more:
-#   { roles = [ "zephyr-hil" ]; }
+#   { roles = [ "hil" ]; }
 # Each role module guards its whole configuration with lib.mkIf, because imports cannot
 # depend on the configuration.
 { lib, ... }:
@@ -18,7 +18,7 @@ in
   options.roles = lib.mkOption {
     type = lib.types.listOf (lib.types.enum roleNames);
     default = [ ];
-    example = [ "zephyr-hil" ];
+    example = [ "hil" ];
     description = "The roles of this machine, see roles/.";
   };
 }

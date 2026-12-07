@@ -54,7 +54,7 @@ Every machine builds an immutable A/B appliance image, following the [nixcademy 
 - The board's U-Boot boots systemd-boot through UEFI, which starts a unified kernel image (UKI) from the FAT `ESP` partition.
 - `/nix/store` is a read-only squashfs slot named `nix-store_<version>`. The UKI of each version pins its own slot, so an update writes the inactive slot and a new UKI, and the next boot switches over. systemd-boot keeps the previous UKI as a fallback entry.
 - `/` is a small ext4 partition for state. It grows to fill the card on first boot.
-- The system has no nix, no perl and no bash login shell: busybox provides the command line tools, systemd the rest ([`nixos/minification.nix`](./nixos/minification.nix)). The ESP32-S31 has no systemd at all, it uses busybox-init ([`nixos/busybox-init.md`](./nixos/busybox-init.md)).
+- The system has no nix, no perl and no bash login shell: busybox provides the command line tools, systemd the rest ([`nixos/minification.nix`](./nixos/minification.nix)). The busybox-init machines (Luckfox, ESP32-S31) have no systemd at all ([`nixos/busybox-init.md`](./nixos/busybox-init.md)).
 
 The initial password of `nixos` is `nixos` (serial console or SSH). `users.mutableUsers` is false on the appliance, so a password changed on the device does not persist. Set `users.users.nixos.hashedPassword` or an SSH key in `nixos/custom.nix` instead (see [`custom-template.nix`](./nixos/custom-template.nix)); an SSH key disables SSH password logins. A nixpkgs with systemd-sysupdate support is required (tested with nixos-26.05).
 
@@ -198,11 +198,26 @@ Tested on hardware: the factory U-Boot starts the second U-Boot from microSD, an
 ## Wandboard
 [`machines/wandboard`](./machines/wandboard/) (i.MX6, armv7l). The boot ROM reads U-Boot SPL at 1 KiB, where a GPT normally keeps its partition entries. The build therefore moves the GPT entry array to sector 2016, behind SPL (1 KiB) and `u-boot.img` (69 KiB). Repartitioning the card with other tools may move the entries back and overwrite the bootloader. The kernel is cross compiled from `imx_v6_v7_defconfig` and trimmed to this board (see [`linux.nix`](./machines/wandboard/linux.nix)).
 
+## Luckfox Pico Mini B (and A)
+[`machines/luckfox-pico-mini`](./machines/luckfox-pico-mini/) (Rockchip RV1103, armv7l, 64 MiB RAM), booting from microSD. Mainline does not support the SoC yet, so U-Boot (v2026.10 plus the v3 series "rockchip: Add support for the RV1103B, RV1103 and RV1106") and the kernel (7.3 plus the v3 series "Add support for the Rockchip RV1106 and RV1103") are built with those patches, vendored from patchwork in `patches/`; drop them once the series is merged. A local patch adds the SD card to the SPL boot order.
+
+- **Status:** serial console and USB device mode (see **USB**). Ethernet is not supported: the Ethernet pads on the edge header are the raw pairs of the SoC's internal PHY (they need an external MagJack), and mainline has no driver support for the RV1106 GMAC yet. USB uses our own kernel patches ([`patches/linux/local`](./machines/luckfox-pico-mini/patches/linux/local/), written from the Rockchip 5.10 vendor kernel, not upstream): CRU resets, the RV1106 USB 2.0 PHY and the DWC3 controller in the dtsi. Untested on hardware.
+- **USB:** the USB-C port runs in device mode as a composite gadget. A network (CDC NCM, works on Linux, macOS and Windows 11 without a driver; Windows 10 has no NCM driver): the board is 10.42.0.1 on `usb0`, the host gets 10.42.0.2 by DHCP (no router, no DNS, so the host does not route through the board). And a serial login on the USB serial port (CDC ACM, `ttyGS0` on the board, `/dev/ttyACM0` on a Linux host, 115200). The `usb-gadget` service in [`sd-image.nix`](./machines/luckfox-pico-mini/sd-image.nix) builds the gadget in configfs. Untested on hardware.
+- **Updates:** over the USB network, with `bb-update` of busybox init (not systemd-sysupdate, [`nixos/busybox-init.md`](./nixos/busybox-init.md) section 5), manual only. The board fetches from `http://10.42.0.2:4142/<image id>/` (the host address on `usb0`, set in [`sd-image.nix`](./machines/luckfox-pico-mini/sd-image.nix); `abImage.updateUrl` of `nixos/custom.nix` is not used here). Set the new `system.image.version` in `nixos/custom.nix` and build as under [Updating](#updating) (`nix-build`, or only this machine's package with `-A luckfox-pico-mini.config.system.build.sysupdate-package`), then run `nix-shell --run serve-updates` on the host (it has to be 10.42.0.2 on the USB link, and a firewall must allow port 4142). On the board: `bb-update install`, then `reboot`. It writes the inactive store slot, names it `nix-store_<new version>` and installs the new UKI to `/boot/EFI/Linux`; the two newest UKIs are kept. To roll back, pick the previous entry in the systemd-boot menu (serial console, 3 s timeout). Untested on hardware.
+- **Console:** UART2, 115200 8N1.
+- **Layout:** the boot ROM reads `idbloader.img` from sector 64, the SPL loads `u-boot.img` from sector 16384 (8 MiB); the partitions start behind 16 MiB.
+- **Blank the SPI NAND.** The boot ROM tries the SPI NAND before the SD card, so the factory loader there wins. Erase it in maskrom mode (`nix-shell -p rkdeveloptool`), or keep it blank.
+- **Mini A:** the Mini A has no SPI NAND, so the same image should boot on it without erasing anything (the kernel has no SPI NAND driver, and the SPL tries the SD card first). Untested.
+- **Unfree:** the DDR init blob comes from `rkbin`, which is unfree but redistributable. Only this package is allowed.
+- **Small boot image:** the kernel is built from `tinyconfig` plus only the needed options, all built in ([`linux.nix`](./machines/luckfox-pico-mini/linux.nix)). The init is busybox ([`nixos/busybox-init.md`](./nixos/busybox-init.md)), not systemd, so the closure has no systemd, udev or perl. Stage 1 is a busybox ash script with a static busybox ([`initrd.nix`](./machines/luckfox-pico-mini/initrd.nix)): it finds the root and the store slot of this version by GPT name in `/sys/class/block`, mounts them and runs `switch_root`; on an error it checks the root file system with `e2fsck -p` before mounting it, and on an error it opens a shell on the console. The initrd is 1.3 MB zstd (3.2 MB unpacked) and the UKI is 3.4 MB. Untested on hardware.
+- **RAM:** zram swap (`busyboxInit.zram`, from `zramSwap`) and a zstd initrd keep the 64 MiB usable.
+- **First boot:** the `grow-root` service (`sd-image.nix`) grows the last partition (root) and its ext4 to the end of the card with `sfdisk`, `partx` and `resize2fs`. It never touches the area in front of the first partition, where the bootloader lives. Login on the console is the user `nixos` (see `nixos/configuration.nix`).
+
 ## ESP32-S31 CoreBoard-1
 [`machines/esp32s31-coreboard1`](./machines/esp32s31-coreboard1/) (ESP32-S31, rv32 soft-float musl, about 11 MB RAM): Linux runs on hart 1 beside Zephyr on hart 0. Details, flashing and the build outputs are in the [machine README](./machines/esp32s31-coreboard1/README.md).
 
 - **Init:** busybox-init ([`nixos/busybox-init.md`](./nixos/busybox-init.md)), not systemd: stock NixOS with systemd does not boot at 11 MB.
-- **Root:** NFSv3 over TCP, served by the HIL runner (the ROC, [`roles/zephyr-hil`](./roles/zephyr-hil/README.md) option `usbNetworks.s31`) over the board's USB port as a CDC-NCM gadget (10.31.0.1 / 10.31.0.2). The export `/srv/s31` is filled with `populate-netroot` (see the machine README).
+- **Root:** NFSv3 over TCP, served by the HIL runner (the ROC, [`roles/hil`](./roles/hil/README.md) option `usbNetworks.s31`) over the board's USB port as a CDC-NCM gadget (10.31.0.1 / 10.31.0.2). The export `/srv/s31` is filled with `populate-netroot` (see the machine README).
 - **Status:** verified on hardware: the gadget enumerates, the NFS root boots with busybox-init, the shell works; `MemTotal` is about 11192 kB, about 6.9 MB available. Not tested on hardware: the USB stick / slot image and `bb-update` slot updates.
 
 ## Raspberry Pi 3 / Zero W
@@ -210,6 +225,11 @@ Tested on hardware: the factory U-Boot starts the second U-Boot from microSD, an
 
 ## Generic machines
 [`machines/generic-aarch64`](./machines/generic-aarch64/) and [`machines/generic-armv7l-hf`](./machines/generic-armv7l-hf/) build images without a bootloader, for boards whose firmware in SPI or eMMC boot partitions already boots UEFI (for example U-Boot with `bootefi` or EDK2). The board specific machines import them.
+
+## Roles
+Roles are reusable sets of packages and services in [`roles/`](./roles/). A machine picks its roles in `machines/<name>/roles.nix` (`{ roles = [ "hil" ]; }`), `nixos/custom.nix` can add more. Machines without a `roles.nix` are not changed. Available roles:
+
+- [`hil`](./roles/hil/README.md): a Zephyr hardware-in-the-loop runner with debug probe and flashing tools, USB/IP over SSH, serial and GDB ports on localhost, and optional GitHub, Forgejo and GitLab CI runners. Used by the ROC-RK3328-CC.
 
 ## CI
 GitHub Actions ([`.github/workflows`](./.github/workflows/)) builds every machine:
@@ -223,10 +243,5 @@ git tag v2 && git push origin v2
 ```
 
 Release images keep the default `abImage.updateUrl`, so boards do not fetch updates from GitHub by themselves: download the update files and serve them at that URL.
-## Roles
-Roles are reusable sets of packages and services in [`roles/`](./roles/). A machine picks its roles in `machines/<name>/roles.nix` (`{ roles = [ "zephyr-hil" ]; }`), `nixos/custom.nix` can add more. Machines without a `roles.nix` are not changed. Available roles:
-
-- [`zephyr-hil`](./roles/zephyr-hil/README.md): a Zephyr hardware-in-the-loop runner with debug probe and flashing tools, USB/IP over SSH, serial and GDB ports on localhost, and optional GitHub, Forgejo and GitLab CI runners. Used by the ROC-RK3328-CC.
-
 
 **Warning:** `nixos/custom.nix` is not part of the CI, so the release images have the default login `nixos` / `nixos`, with SSH password logins enabled. Only use them on a trusted network, or build your own images with your password hash or SSH key.
