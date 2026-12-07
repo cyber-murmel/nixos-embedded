@@ -1,0 +1,51 @@
+From 7a6c772ba5cafd48a0c99866d4ea85ca24e372bc Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 23:26:31 +0100
+Subject: [PATCH] tools/zsdr: zsdr_cat and zsdr_tcp (rtl_tcp) for /dev/zsdr0
+
+Static riscv32 musl soft-float build through tools/zsdr/shell.nix.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ tools/zsdr/.gitignore |  2 ++
+ tools/zsdr/README     | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+ create mode 100644 tools/zsdr/.gitignore
+ create mode 100644 tools/zsdr/README
+
+diff --git a/tools/zsdr/.gitignore b/tools/zsdr/.gitignore
+new file mode 100644
+index 0000000..2789770
+--- /dev/null
++++ b/tools/zsdr/.gitignore
+@@ -0,0 +1,2 @@
++zsdr_cat
++zsdr_tcp
+diff --git a/tools/zsdr/README b/tools/zsdr/README
+new file mode 100644
+index 0000000..74970bb
+--- /dev/null
++++ b/tools/zsdr/README
+@@ -0,0 +1,22 @@
++zsdr tools: userspace for /dev/zsdr0 (driver drivers/misc/esp32s31-zsdr.c,
++UAPI linux/include/uapi/linux/zsdr.h).  Plain C, libc only.
++
++  zsdr_cat [-d DEV] [-r RATE] [-f HZ] [-g GAIN|-1] [-t SECONDS] [-o FILE|-]
++      Start the stream, read it, print once per second: B/s, overruns and
++      holes of that second, mean and RMS of I and Q.  Exit 1 on an overrun.
++      Exit test of Step 3:  zsdr_cat -r 2000000 -t 60   (while a USB dd runs)
++
++  zsdr_tcp [-a ADDR] [-p PORT] [-d DEV] [-s RATE]
++      rtl_tcp server (default port 1234, one client at a time, u8 offset
++      binary).  Rates are rounded to 2500000 2000000 1600000 1250000
++      1000000 800000 640000.  Gain 0..4960 (tenths of dB) maps onto
++      0..gain_max.
++
++Build for the target (static, musl, rv32ima soft float, ilp32 like the rc2
++rootfs).  The first run builds gcc and musl for that ABI (about an hour;
++nixpkgs has no cache for it), later runs reuse the store:
++
++  nix-shell --pure --cores 4 tools/zsdr/shell.nix \
++      --run 'make -C tools/zsdr clean all STATIC=1'
++
++Native build for a syntax check:  make -C tools/zsdr

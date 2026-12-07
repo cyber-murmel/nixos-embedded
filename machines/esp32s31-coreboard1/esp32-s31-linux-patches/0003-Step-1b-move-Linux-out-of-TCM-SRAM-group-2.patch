@@ -1,0 +1,209 @@
+From d891ba3195abf83f07917fb0d0b7445f632f5711 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 19:57:38 +0100
+Subject: [PATCH] Step 1b: move Linux out of TCM SRAM group 2
+
+DMA pool to 64 KiB of PSRAM at 0x50F40000 on CoreBoard-1 (uncached for
+hart 1 by a PMA entry in OpenSBI), the trap-sram node and the esp_shm
+node gone, a mailbox node at 0x2F01F000 instead.  OpenSBI keeps HOST_REQ
+and the cache lock word in the mailbox page.  CONFIG_RISCV_TRAP_SRAM and
+the ESP-Hosted driver are off on CoreBoard-1.  Korvo-1 keeps its SRAM
+pool; the generic board keeps the esp_shm node.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../board/esp32s31/linux-coreboard1.fragment  |  8 +++++-
+ .../riscv/boot/dts/espressif/esp32s31.dts     | 18 ++++++++++++-
+ .../riscv/boot/dts/espressif/esp32s31.dtsi    | 26 +++++--------------
+ .../dts/espressif/esp32s31_coreboard1.dts     | 10 +++++++
+ .../boot/dts/espressif/esp32s31_korvo1.dts    |  8 ++++++
+ opensbi/platform/esp32s31/platform.c          | 19 +++++++++++---
+ 6 files changed, 64 insertions(+), 25 deletions(-)
+
+diff --git a/br2-external/board/esp32s31/linux-coreboard1.fragment b/br2-external/board/esp32s31/linux-coreboard1.fragment
+index 0dd1da0..3d86006 100644
+--- a/br2-external/board/esp32s31/linux-coreboard1.fragment
++++ b/br2-external/board/esp32s31/linux-coreboard1.fragment
+@@ -4,7 +4,7 @@ CONFIG_BUILTIN_DTB_NAME="espressif/esp32s31_coreboard1"
+ # The UART is the only console.  The root is p2 of the USB stick with the
+ # disk signature of genimage.cfg, also when other USB disks are connected:
+ # rootwait waits for usb-storage, which scans a new stick after 1 s.
+-CONFIG_CMDLINE="earlycon=sbi console=ttyS0,115200 esp32_shm.radio_service=bt+154 root=PARTUUID=45533331-02 rootfstype=ext4 rootwait rootflags=errors=remount-ro rw"
++CONFIG_CMDLINE="earlycon=sbi console=ttyS0,115200 root=PARTUUID=45533331-02 rootfstype=ext4 rootwait rootflags=errors=remount-ro rw"
+ 
+ # The one USB port has the root stick, and no console takes input from a
+ # USB keyboard.  I2C stays for /dev/i2c-0 on ESP_I2C.  The board has
+@@ -25,3 +25,9 @@ CONFIG_MOTORCOMM_PHY=y
+ CONFIG_NVMEM=y
+ CONFIG_NVMEM_ESP32S31_EFUSE=y
+ # CONFIG_PTP_1588_CLOCK is not set
++
++# Step 1b: Linux leaves TCM SRAM.  The trap code stays in PSRAM, and the
++# ESP-Hosted driver (esp_shm) is off: hart 0 runs Zephyr, with the mailbox
++# page at 0x2f01f000 for OpenSBI only.
++# CONFIG_RISCV_TRAP_SRAM is not set
++# CONFIG_ESP32S31_HOSTED is not set
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
+index 0ba18af..792ca0a 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -48,7 +48,23 @@
+ 	status = "disabled";
+ };
+ 
+-/* The "rootfs" and "data" partitions of partitions-esp32s31.csv. */
++/*
++ * ESP-Hosted on hart 0: SRAM rings, FROM_CPU_1/2 doorbells.  This board
++ * keeps the old shared block; CoreBoard-1 has only the mailbox page.
++ * The "rootfs" and "data" partitions of partitions-esp32s31.csv.
++ */
++/ {
++	soc {
++		wifi: wifi@2f050000 {
++			compatible = "esp,esp32s31-hosted-shm";
++			reg = <0x2f050000 0xd000>, <0x20586014 0x8>;
++			reg-names = "shm", "doorbell";
++			interrupt-parent = <&clic>;
++			interrupts = <35 67 IRQ_TYPE_LEVEL_HIGH>;
++		};
++	};
++};
++
+ &wifi {
+ 	flash {
+ 		partitions {
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi b/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
+index b86eea4..d0c9b7d 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
+@@ -37,17 +37,12 @@
+ 			no-map;
+ 		};
+ 
+-		/* Sv32 has no uncached mapping: coherent memory is in SRAM. */
+-		dma_pool: dma-pool@2f040000 {
+-			compatible = "shared-dma-pool";
+-			reg = <0x2f040000 0xe000>;
+-			linux,dma-default;
+-			no-map;
+-		};
+-
+-		/* The kernel trap code, CONFIG_RISCV_TRAP_SRAM_PHYS. */
+-		trap-sram@2f04e000 {
+-			reg = <0x2f04e000 0x2000>;
++		/*
++		 * The mailbox page of hart 0 (Zephyr): HOST_REQ and the cache lock
++		 * word, used by OpenSBI only.  Linux never maps it.
++		 */
++		mailbox@2f01f000 {
++			reg = <0x2f01f000 0x1000>;
+ 			no-map;
+ 		};
+ 
+@@ -261,15 +256,6 @@
+ 			quality = <1000>;
+ 		};
+ 
+-		/* ESP-Hosted on hart 0: SRAM rings, FROM_CPU_1/2 doorbells. */
+-		wifi: wifi@2f050000 {
+-			compatible = "esp,esp32s31-hosted-shm";
+-			reg = <0x2f050000 0xd000>, <0x20586014 0x8>;
+-			reg-names = "shm", "doorbell";
+-			interrupt-parent = <&clic>;
+-			interrupts = <35 67 IRQ_TYPE_LEVEL_HIGH>;
+-		};
+-
+ 		usb_phy: phy@205870ac {
+ 			compatible = "esp,esp32s31-usb-phy";
+ 			reg = <0x205870ac 0x4>, <0x20359030 0x4>,
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+index 5f9cec4..d9f85d8 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+@@ -23,6 +23,16 @@
+ 	};
+ };
+ 
++&{/reserved-memory} {
++	/* Coherent DMA in PSRAM: OpenSBI makes it uncached for hart 1 (PMA). */
++	dma_pool: dma-pool@50f40000 {
++		compatible = "shared-dma-pool";
++		reg = <0x50f40000 0x10000>;
++		linux,dma-default;
++		no-map;
++	};
++};
++
+ &pinctrl {
+ 	/* The SoC list, ETH_INTN of the PHY (GPIO4, on J2), the LED (GPIO60). */
+ 	gpio-reserved-ranges = <4 1>, <26 9>, <41 1>, <58 2>, <60 1>;
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
+index 8bc8c02..901ea42 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
+@@ -13,6 +13,14 @@
+ 	compatible = "esp,esp32s31-korvo-1", "esp,esp32s31";
+ 
+ 	reserved-memory {
++		/* Korvo-1 keeps the coherent DMA pool in SRAM. */
++		dma_pool: dma-pool@2f040000 {
++			compatible = "shared-dma-pool";
++			reg = <0x2f040000 0xe000>;
++			linux,dma-default;
++			no-map;
++		};
++
+ 		/* The LCD DMA reads it after the handoff, uncached (PMA). */
+ 		fb_region: framebuffer@50f40000 {
+ 			reg = <0x50f40000 0xc0000>;
+diff --git a/opensbi/platform/esp32s31/platform.c b/opensbi/platform/esp32s31/platform.c
+index f4701ca..63179f7 100644
+--- a/opensbi/platform/esp32s31/platform.c
++++ b/opensbi/platform/esp32s31/platform.c
+@@ -15,6 +15,15 @@
+ #include <sbi/sbi_timer.h>
+ #include "esp32s31-hosted-shm.h"
+ 
++/*
++ * The mailbox page in the top 4 KiB of TCM group 0, owned by hart 0 (Zephyr):
++ * HOST_REQ and CACHE_LOCK at the offsets of the old shared block.  The only
++ * SRAM that OpenSBI touches.
++ */
++#define ESP32S31_MAILBOX_BASE		0x2f01f000UL
++#define ESP32S31_MAILBOX_HOST_REQ	(ESP32S31_MAILBOX_BASE + ESP_SHM_HOST_REQ_OFF)
++#define ESP32S31_MAILBOX_CACHE_LOCK	(ESP32S31_MAILBOX_BASE + ESP_SHM_CACHE_LOCK_OFF)
++
+ #define ESP32S31_UART0_BASE		0x2038a000UL
+ #define ESP32S31_UART_FIFO		0x00UL
+ #define ESP32S31_UART_STATUS		0x1cUL
+@@ -124,6 +133,11 @@ static void esp32s31_pma_init(void)
+ 	csr_write_num(ESP32S31_PMAADDR0 + 1,
+ 		      ESP32S31_PMA_NAPOT(0x50f80000UL, 0x00080000UL));
+ 	csr_write_num(ESP32S31_PMACFG0 + 1, ESP32S31_PMA_RW_UNCACHED);
++#else
++	/* CoreBoard-1: the 64 KiB coherent DMA pool of Linux (dma-pool in the DTS). */
++	csr_write_num(ESP32S31_PMAADDR0,
++		      ESP32S31_PMA_NAPOT(0x50f40000UL, 0x00010000UL));
++	csr_write_num(ESP32S31_PMACFG0, ESP32S31_PMA_RW_UNCACHED);
+ #endif
+ }
+ 
+@@ -204,8 +218,7 @@ static int esp32s31_system_reset_check(u32 type, u32 reason)
+ static void esp32s31_request_poweroff(void)
+ {
+ 	atomic_raw_set_bit(__builtin_ctz(ESP_SHM_REQ_POWEROFF),
+-			   (volatile unsigned long *)(ESP_SHM_ADDR + ESP_SHM_CTRL +
+-						      ESP_SHM_HOST_REQ_OFF));
++			   (volatile unsigned long *)ESP32S31_MAILBOX_HOST_REQ);
+ 	/* The request before the doorbell: the AMO above is relaxed. */
+ 	wmb();
+ 	reg_write(ESP32S31_DOORBELL_TO_FW, 1);
+@@ -430,7 +443,7 @@ static int esp32s31_timer_init(void)
+ #define ESP32S31_SBI_ICACHE_SYNC	4
+ 
+ #define ESP32S31_CACHE_LOCK \
+-	((volatile unsigned long *)(ESP_SHM_ADDR + ESP_SHM_CTRL + ESP_SHM_CACHE_LOCK_OFF))
++	((volatile unsigned long *)ESP32S31_MAILBOX_CACHE_LOCK)
+ 
+ /* Erratum: a single write-back can lose part of the range, so run it twice. */
+ static void esp32s31_cache_sync(unsigned long map, unsigned long op,

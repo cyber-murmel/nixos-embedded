@@ -1,0 +1,51 @@
+From 1fe5d668089b8c05733edca2dbf221e7f3908172 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 23:59:15 +0100
+Subject: [PATCH] zsdr: a restart is not an overrun, lap limit from the writer
+ lead
+
+The cached read path counted an overrun for a restart (ZS_WR went
+backwards) and the pre-copy limit of half the ring counted start-up
+bursts of 64 to 98 KiB that are not a loss. The limit is now the ring
+minus the 32 KiB writer lead minus one chunk.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ linux/drivers/misc/esp32s31-zsdr.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/linux/drivers/misc/esp32s31-zsdr.c b/linux/drivers/misc/esp32s31-zsdr.c
+index a03f728..d1927d4 100644
+--- a/linux/drivers/misc/esp32s31-zsdr.c
++++ b/linux/drivers/misc/esp32s31-zsdr.c
+@@ -153,11 +153,12 @@ static inline u32 ring_avail(struct zsdr *z, u32 wr)
+ 
+ /*
+  * Zephyr writes up to 32640 bytes (8 nodes) past the published ZS_WR before it
+- * publishes again, so only half the ring is safe to read.
++ * publishes again, so the rest of the ring minus one chunk is safe to read.
+  */
+ static inline u32 ring_limit(struct zsdr *z)
+ {
+-	return z->ring_size - z->ring_size / 2;
++	/* the writer may be 32 KiB ahead of ZS_WR, and a chunk is read after the check */
++	return max(z->ring_size / 4, z->ring_size - ZSDR_WRITER_AHEAD - ZSDR_CHUNK);
+ }
+ 
+ /*
+@@ -499,9 +500,12 @@ static ssize_t zsdr_read(struct file *file, char __user *buf, size_t count,
+ 			wr = mb_read(z, ZS_WR);
+ 			if ((s32)(wr - z->pos) < 0 ||
+ 			    wr - z->pos > z->ring_size - ZSDR_WRITER_AHEAD) {
+-				z->overruns++;
+-				z->pos = (s32)(wr - z->pos) < 0 ? wr :
+-					 wr - z->ring_size / 4;
++				if ((s32)(wr - z->pos) < 0) {
++					z->pos = wr;	/* restart, not a loss */
++				} else {
++					z->overruns++;
++					z->pos = wr - z->ring_size / 4;
++				}
+ 				mb_write(z, ZS_RD, z->pos);
+ 				done = n;
+ 				break;

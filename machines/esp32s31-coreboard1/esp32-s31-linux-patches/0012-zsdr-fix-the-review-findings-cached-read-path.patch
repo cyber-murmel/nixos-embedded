@@ -1,0 +1,591 @@
+From 81ce93deb42c066bad42d38edd1c74440db5628d Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 23:43:24 +0100
+Subject: [PATCH] zsdr: fix the review findings, cached read path
+
+Command wait and wakeups paired (wake_up_all), a separate reader lock so a
+command does not stall read(); ownership by the opener plus the LINUX_OWNS
+bit with a grace time; release always stops a stream it started; reader
+margin of half a ring and a quarter-ring skip; resync after a timed-out
+START when the answer arrives; suppress_bind_attrs; Kconfig depends on
+RISCV for COMPILE_TEST; zsdr_tcp drains before POLLERR; zsdr_cat -n.
+Read path: cached mapping with copy_to_user (mode 1, default), uncached
+(0), cached with SBI invalidate (2), compare debug parameter.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ linux/drivers/misc/esp32s31-zsdr.c            | 254 ++++++++++++++----
+ linux/include/uapi/linux/zsdr.h               |   2 +-
+ .../0026-misc-esp32s31-zsdr-kconfig.patch     |   2 +-
+ tools/zsdr/README                             |   6 +
+ tools/zsdr/zsdr_cat.c                         |  59 ++--
+ tools/zsdr/zsdr_tcp.c                         |   9 +-
+ 6 files changed, 259 insertions(+), 73 deletions(-)
+
+diff --git a/linux/drivers/misc/esp32s31-zsdr.c b/linux/drivers/misc/esp32s31-zsdr.c
+index 8680cbb..a03f728 100644
+--- a/linux/drivers/misc/esp32s31-zsdr.c
++++ b/linux/drivers/misc/esp32s31-zsdr.c
+@@ -15,7 +15,9 @@
+  */
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/align.h>
+ #include <linux/io.h>
++#include <linux/memremap.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -26,6 +28,7 @@
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/wait.h>
++#include <asm/sbi.h>
+ #include <linux/workqueue.h>
+ #include <uapi/linux/zsdr.h>
+ 
+@@ -72,20 +75,47 @@
+ #define ZSDR_CMD_TIMEOUT_MS	1000
+ #define ZSDR_IRQ_BYTES		(16 * 1024)
+ #define ZSDR_BOUNCE		4096
++#define ZSDR_WRITER_AHEAD	32768	/* Zephyr writes up to 32640 B before it publishes */
++#define ZSDR_CHUNK		16384	/* copy_to_user from the cached ring */
++
++#define ZSDR_SBI_EXT		0x09000612	/* as drivers/cache/esp32s31-cache.c */
++#define ZSDR_SBI_CACHE_INV	1
+ #define ZSDR_WAIT_SLICE_MS	50
++#define ZSDR_STATUS_GRACE_MS	300
++
++/*
++ * Read path.  0: uncached alias (an uncached word read costs about 120
++ * cycles, 60% of the hart at 5 MB/s).  1: cached mapping, copy_to_user from
++ * the ring (the harts share the D-cache: no maintenance).  2: as 1, and
++ * the SBI cache invalidate of each chunk first, in case it is per hart.
++ * compare: read each chunk both ways, count the bytes that differ.
++ */
++static int mode = 1;
++module_param(mode, int, 0644);
++MODULE_PARM_DESC(mode, "ring read path: 0 uncached alias, 1 cached, 2 cached with invalidate");
++static bool compare;
++module_param(compare, bool, 0644);
++MODULE_PARM_DESC(compare, "debug: read cached and uncached, count the bytes that differ (status.mismatches)");
+ 
+ struct zsdr {
+ 	struct device *dev;
+ 	void __iomem *mb;
+ 	void __iomem *doorbell;
+-	void __iomem *ring;
++	void __iomem *ring;	/* uncached alias */
++	const void *ring_c;	/* cached, NULL if it could not be mapped */
++	u32 ring_phys;
++	u32 mismatches;
+ 	u32 ring_size;
+ 	struct resource heap;
+ 	struct miscdevice misc;
+ 	struct delayed_work ready_work;
+ 	wait_queue_head_t wq;
+-	struct mutex lock;	/* ready, ring mapping, commands */
++	struct mutex lock;	/* ready, ring mapping, commands, started */
++	struct mutex rd_lock;	/* pos, overruns, pos_invalid, one read() at a time */
+ 	bool ready;
++	bool started;		/* this opener started the stream */
++	bool pos_invalid;	/* START/SET_RATE timed out: pos waits for the answer */
++	unsigned long grace;	/* jiffies: the status word of Zephyr may be stale */
+ 	unsigned long busy;	/* bit 0: single opener */
+ 	u32 seq;
+ 	u32 pos;		/* reader position, bytes since START */
+@@ -121,6 +151,56 @@ static inline u32 ring_avail(struct zsdr *z, u32 wr)
+ 	return wr - z->pos;	/* u32 wrapping */
+ }
+ 
++/*
++ * Zephyr writes up to 32640 bytes (8 nodes) past the published ZS_WR before it
++ * publishes again, so only half the ring is safe to read.
++ */
++static inline u32 ring_limit(struct zsdr *z)
++{
++	return z->ring_size - z->ring_size / 2;
++}
++
++/*
++ * Bring pos in line with wr (rd_lock held).  A counter that went backwards is
++ * a restart of the stream (START, SET_RATE): follow it.  A reader that is more
++ * than the safe part behind skips to a quarter ring behind the writer and
++ * counts an overrun.
++ */
++static void zsdr_sync(struct zsdr *z, u32 wr)
++{
++	if ((s32)(wr - z->pos) < 0) {
++		z->pos = wr;
++	} else if (wr - z->pos > ring_limit(z)) {
++		z->pos = wr - z->ring_size / 4;
++		z->overruns++;
++	}
++}
++
++/* The status word follows the radio with a delay of 100 ms. */
++static bool zsdr_owned(struct zsdr *z)
++{
++	return time_before(jiffies, z->grace) ||
++	       (mb_read(z, ZS_STATUS) & ZSDR_ST_LINUX_OWNS);
++}
++
++static void zsdr_cache_inv(u32 paddr, u32 len)
++{
++	u32 start = ALIGN_DOWN(paddr, 64), end = ALIGN(paddr + len, 64);
++
++	sbi_ecall(ZSDR_SBI_EXT, ZSDR_SBI_CACHE_INV, start, end - start,
++		  0, 0, 0, 0);
++}
++
++static u32 zsdr_diff(const void *a, const void *b, u32 len)
++{
++	const u8 *x = a, *y = b;
++	u32 i, d = 0;
++
++	for (i = 0; i < len; i++)
++		d += x[i] != y[i];
++	return d;
++}
++
+ /* Called with z->lock held. */
+ static int zsdr_try_ready(struct zsdr *z)
+ {
+@@ -148,6 +228,18 @@ static int zsdr_try_ready(struct zsdr *z)
+ 	z->ring = devm_ioremap(z->dev, base + ZSDR_UNCACHED_OFFSET, size);
+ 	if (!z->ring)
+ 		return -ENOMEM;
++	/*
++	 * The cached view: the PMA of the hart makes PSRAM cacheable, and the
++	 * two harts share the data cache, so this sees what hart 0 wrote.
++	 */
++	z->ring_c = devm_memremap(z->dev, base, size, MEMREMAP_WB);
++	if (IS_ERR(z->ring_c))
++		z->ring_c = (__force void *)devm_ioremap(z->dev, base, size);
++	if (!z->ring_c || IS_ERR(z->ring_c)) {
++		z->ring_c = NULL;
++		dev_warn(z->dev, "no cached mapping, mode 0 only\n");
++	}
++	z->ring_phys = base;
+ 	z->ring_size = size;
+ 	z->ready = true;
+ 	dev_info(z->dev, "service up: ring %#x+%#x, rate %u, gain max %u\n",
+@@ -172,7 +264,7 @@ static irqreturn_t zsdr_irq(int irq, void *data)
+ 	struct zsdr *z = data;
+ 
+ 	iowrite32(0, z->doorbell + DOORBELL_TO_HOST);
+-	wake_up_interruptible_all(&z->wq);
++	wake_up_all(&z->wq);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -208,10 +300,14 @@ static int zsdr_open(struct inode *inode, struct file *file)
+ 	ret = zsdr_try_ready(z);
+ 	if (!ret) {
+ 		z->seq = mb_read(z, CMD_SEQ);
++		z->started = false;
++		mutex_lock(&z->rd_lock);
+ 		z->pos = mb_read(z, ZS_WR);
++		z->pos_invalid = false;
+ 		z->overruns = 0;
+-		mb_write(z, ZS_IRQ_BYTES, ZSDR_IRQ_BYTES);
+ 		mb_write(z, ZS_RD, z->pos);
++		mutex_unlock(&z->rd_lock);
++		mb_write(z, ZS_IRQ_BYTES, ZSDR_IRQ_BYTES);
+ 	}
+ 	mutex_unlock(&z->lock);
+ 	if (ret)
+@@ -224,8 +320,9 @@ static int zsdr_release(struct inode *inode, struct file *file)
+ 	struct zsdr *z = container_of(file->private_data, struct zsdr, misc);
+ 
+ 	mutex_lock(&z->lock);
+-	if (mb_read(z, ZS_STATUS) & ZSDR_ST_RUNNING)
++	if (z->started)
+ 		zsdr_command(z, CMD_STOP, 0, 0);
++	z->started = false;
+ 	mb_write(z, ZS_IRQ_BYTES, 0);
+ 	mutex_unlock(&z->lock);
+ 	clear_bit(0, &z->busy);
+@@ -243,6 +340,7 @@ static void zsdr_get_status(struct zsdr *z, struct zsdr_status *st)
+ 	st->holes = mb_read(z, ZS_HOLES);
+ 	st->overruns = READ_ONCE(z->overruns);
+ 	st->ring_size = z->ring_size;
++	st->mismatches = READ_ONCE(z->mismatches);
+ }
+ 
+ static long zsdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -263,16 +361,34 @@ static long zsdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 			mb_write(z, ZS_IRQ_BYTES, ZSDR_IRQ_BYTES);
+ 			ret = zsdr_command(z, cmd == ZSDR_IOC_START ?
+ 					   CMD_START : CMD_SET_RATE, v32, 0);
+-			/* The counter counts from START: follow it. */
+-			z->pos = mb_read(z, ZS_WR);
+-			mb_write(z, ZS_RD, z->pos);
++			/*
++			 * A start that timed out may still happen: release
++			 * stops it.  The counter counts from START: follow it
++			 * after the answer, or when the answer comes late.
++			 */
++			if (cmd == ZSDR_IOC_START && (!ret || ret == -ETIMEDOUT)) {
++				z->started = true;
++				z->grace = jiffies + msecs_to_jiffies(ZSDR_STATUS_GRACE_MS);
++			}
++			scoped_guard(mutex, &z->rd_lock) {
++				if (ret == -ETIMEDOUT) {
++					z->pos_invalid = true;
++				} else if (!ret) {
++					z->pos = mb_read(z, ZS_WR);
++					z->pos_invalid = false;
++					mb_write(z, ZS_RD, z->pos);
++				}
++			}
+ 		}
+-		wake_up_interruptible_all(&z->wq);
++		wake_up_all(&z->wq);
+ 		return ret;
+ 	case ZSDR_IOC_STOP:
+-		scoped_guard(mutex, &z->lock)
++		scoped_guard(mutex, &z->lock) {
+ 			ret = zsdr_command(z, CMD_STOP, 0, 0);
+-		wake_up_interruptible_all(&z->wq);
++			if (!ret || ret == -ETIMEDOUT)
++				z->started = false;
++		}
++		wake_up_all(&z->wq);
+ 		return ret;
+ 	case ZSDR_IOC_SET_FREQ:
+ 		if (copy_from_user(&v64, uarg, sizeof(v64)))
+@@ -294,16 +410,6 @@ static long zsdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	return -ENOTTY;
+ }
+ 
+-/*
+- * The reader fell behind: jump to a quarter ring behind the writer, so
+- * that the next reads do not fall behind again at once.
+- */
+-static void zsdr_skip(struct zsdr *z, u32 wr)
+-{
+-	z->pos = wr - (z->ring_size - z->ring_size / 4);
+-	z->overruns++;
+-}
+-
+ static ssize_t zsdr_read(struct file *file, char __user *buf, size_t count,
+ 			 loff_t *ppos)
+ {
+@@ -313,52 +419,105 @@ static ssize_t zsdr_read(struct file *file, char __user *buf, size_t count,
+ 
+ 	if (!count)
+ 		return 0;
+-	mutex_lock(&z->lock);	/* one reader at a time; commands wait */
++	mutex_lock(&z->rd_lock);	/* one reader at a time; commands do not wait for it */
+ 	while (!done) {
+ 		u32 wr = mb_read(z, ZS_WR), avail, off, n, first;
+-
+-		if (ring_avail(z, wr) > z->ring_size)
+-			zsdr_skip(z, wr);
+-		avail = ring_avail(z, wr);
+-		if (!avail) {
+-			if (!(mb_read(z, ZS_STATUS) & ZSDR_ST_RUNNING)) {
+-				ret = -EIO;
++		bool wait = false, cached;
++
++		if (z->pos_invalid) {
++			/* Resync when the late answer of START has come. */
++			if (mb_read(z, RSP_SEQ) == READ_ONCE(z->seq)) {
++				z->pos = wr;
++				z->pos_invalid = false;
++			} else {
++				wait = true;
++			}
++		}
++		if (!wait) {
++			zsdr_sync(z, wr);
++			avail = ring_avail(z, wr);
++			wait = !avail;
++		}
++		if (wait) {
++			if (!READ_ONCE(z->started) || !zsdr_owned(z)) {
++				ret = -EIO;	/* stopped, or not the stream of Linux */
+ 				break;
+ 			}
+ 			if (file->f_flags & O_NONBLOCK) {
+ 				ret = -EAGAIN;
+ 				break;
+ 			}
+-			mutex_unlock(&z->lock);
++			mutex_unlock(&z->rd_lock);
+ 			wait_event_interruptible_timeout(z->wq,
+-				ring_avail(z, mb_read(z, ZS_WR)) != 0,
++				ring_avail(z, mb_read(z, ZS_WR)) != 0 ||
++				!READ_ONCE(z->started),
+ 				msecs_to_jiffies(ZSDR_WAIT_SLICE_MS));
+ 			if (signal_pending(current))
+ 				return -ERESTARTSYS;
+-			mutex_lock(&z->lock);
++			mutex_lock(&z->rd_lock);
+ 			continue;
+ 		}
+-		n = min_t(size_t, min_t(u32, avail, ZSDR_BOUNCE), count);
++		cached = mode > 0 && z->ring_c;
++		n = min_t(size_t, min_t(u32, avail, cached && !compare ?
++					ZSDR_CHUNK : ZSDR_BOUNCE), count);
+ 		off = z->pos & (z->ring_size - 1);
+ 		first = min(n, z->ring_size - off);
+-		memcpy_fromio(z->bounce, z->ring + off, first);
+-		memcpy_fromio(z->bounce + first, z->ring, n - first);
+-		/* Overwritten while copying: drop the chunk, skip ahead. */
+-		wr = mb_read(z, ZS_WR);
+-		if (ring_avail(z, wr) > z->ring_size) {
+-			zsdr_skip(z, wr);
+-			continue;
++		if (!cached || compare) {
++			memcpy_fromio(z->bounce, z->ring + off, first);
++			memcpy_fromio(z->bounce + first, z->ring, n - first);
++		}
++		if (cached) {
++			if (mode > 1) {
++				zsdr_cache_inv(z->ring_phys + off, first);
++				if (n > first)
++					zsdr_cache_inv(z->ring_phys, n - first);
++			}
++			if (compare) {
++				z->mismatches += zsdr_diff(z->bounce, z->ring_c + off, first);
++				z->mismatches += zsdr_diff(z->bounce + first, z->ring_c, n - first);
++			}
++		}
++		/* Uncached: overwritten while copying, drop the chunk, skip ahead. */
++		if (!cached) {
++			wr = mb_read(z, ZS_WR);
++			if ((s32)(wr - z->pos) < 0 || wr - z->pos > ring_limit(z)) {
++				zsdr_sync(z, wr);
++				continue;
++			}
+ 		}
+-		if (copy_to_user(buf, z->bounce, n)) {
+-			ret = -EFAULT;
+-			break;
++		if (cached && !compare) {
++			if (copy_to_user(buf, z->ring_c + off, first) ||
++			    (n > first && copy_to_user(buf + first, z->ring_c, n - first))) {
++				ret = -EFAULT;
++				break;
++			}
++			/*
++			 * No bounce: a lap during the copy (the thread stood
++			 * still for more than half a ring) cannot be undone,
++			 * only counted.
++			 */
++			wr = mb_read(z, ZS_WR);
++			if ((s32)(wr - z->pos) < 0 ||
++			    wr - z->pos > z->ring_size - ZSDR_WRITER_AHEAD) {
++				z->overruns++;
++				z->pos = (s32)(wr - z->pos) < 0 ? wr :
++					 wr - z->ring_size / 4;
++				mb_write(z, ZS_RD, z->pos);
++				done = n;
++				break;
++			}
++		} else {
++			if (copy_to_user(buf, z->bounce, n)) {
++				ret = -EFAULT;
++				break;
++			}
+ 		}
+ 		z->pos += n;
+ 		mb_write(z, ZS_RD, z->pos);
+ 		done = n;
+ 		ret = 0;
+ 	}
+-	mutex_unlock(&z->lock);
++	mutex_unlock(&z->rd_lock);
+ 	return done ? done : ret;
+ }
+ 
+@@ -370,9 +529,10 @@ static __poll_t zsdr_poll(struct file *file, poll_table *wait)
+ 
+ 	poll_wait(file, &z->wq, wait);
+ 	wr = mb_read(z, ZS_WR);
+-	if (ring_avail(z, wr))
++	if (!z->pos_invalid && (s32)(wr - z->pos) != 0 &&
++	    READ_ONCE(z->started))
+ 		mask |= EPOLLIN | EPOLLRDNORM;
+-	if (!(mb_read(z, ZS_STATUS) & ZSDR_ST_RUNNING))
++	if (!READ_ONCE(z->started) || !zsdr_owned(z))
+ 		mask |= EPOLLERR;
+ 	return mask;
+ }
+@@ -401,6 +561,7 @@ static int zsdr_probe(struct platform_device *pdev)
+ 	if (!z->bounce)
+ 		return -ENOMEM;
+ 	mutex_init(&z->lock);
++	mutex_init(&z->rd_lock);
+ 	init_waitqueue_head(&z->wq);
+ 	INIT_DELAYED_WORK(&z->ready_work, zsdr_ready_work);
+ 
+@@ -459,6 +620,7 @@ static struct platform_driver zsdr_driver = {
+ 	.driver = {
+ 		.name = "esp32s31-zsdr",
+ 		.of_match_table = zsdr_of_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(zsdr_driver);
+diff --git a/linux/include/uapi/linux/zsdr.h b/linux/include/uapi/linux/zsdr.h
+index 7e69847..1354a18 100644
+--- a/linux/include/uapi/linux/zsdr.h
++++ b/linux/include/uapi/linux/zsdr.h
+@@ -24,7 +24,7 @@ struct zsdr_status {
+ 	__u32 holes;		/* samples lost on hart 0 */
+ 	__u32 overruns;		/* times this reader fell behind the ring */
+ 	__u32 ring_size;	/* bytes */
+-	__u32 reserved;
++	__u32 mismatches;	/* bytes that differed in the compare debug mode */
+ };
+ 
+ #define ZSDR_IOC_MAGIC		'z'
+diff --git a/linux/patches/0026-misc-esp32s31-zsdr-kconfig.patch b/linux/patches/0026-misc-esp32s31-zsdr-kconfig.patch
+index 0ef9ffd..bc90c66 100644
+--- a/linux/patches/0026-misc-esp32s31-zsdr-kconfig.patch
++++ b/linux/patches/0026-misc-esp32s31-zsdr-kconfig.patch
+@@ -17,7 +17,7 @@ diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+ +
+ +config ESP32S31_ZSDR
+ +	tristate "ESP32-S31 SDR stream from Zephyr on hart 0"
+-+	depends on SOC_ESP32S31 || COMPILE_TEST
+++	depends on SOC_ESP32S31 || (COMPILE_TEST && RISCV)
+ +	depends on OF && HAS_IOMEM
+ +	help
+ +	  Say Y to read the SDR stream that Zephyr on hart 0 of the ESP32-S31
+diff --git a/tools/zsdr/README b/tools/zsdr/README
+index 74970bb..681be84 100644
+--- a/tools/zsdr/README
++++ b/tools/zsdr/README
+@@ -20,3 +20,9 @@ nixpkgs has no cache for it), later runs reuse the store:
+       --run 'make -C tools/zsdr clean all STATIC=1'
+ 
+ Native build for a syntax check:  make -C tools/zsdr
++
++Read path of the driver (kernel parameter or /sys/module/esp32s31_zsdr/parameters/):
++  esp32s31_zsdr.mode=0  uncached alias (about 60% of the hart at 5 MB/s)
++  esp32s31_zsdr.mode=1  cached mapping, copy_to_user from the ring (default)
++  esp32s31_zsdr.mode=2  as 1, with the SBI cache invalidate of each chunk
++  esp32s31_zsdr.compare=1  reads both ways, zsdr_cat prints "mismatches"
+diff --git a/tools/zsdr/zsdr_cat.c b/tools/zsdr/zsdr_cat.c
+index a962e87..4393c2c 100644
+--- a/tools/zsdr/zsdr_cat.c
++++ b/tools/zsdr/zsdr_cat.c
+@@ -31,32 +31,18 @@ static void usage(void)
+ {
+ 	fprintf(stderr,
+ 		"usage: zsdr_cat [-d DEV] [-r RATE] [-f FREQ_HZ] [-g GAIN|-1] [-t SECONDS]\n"
++		"                [-n RUNS (open, start, read, stop, close each)]\n"
+ 		"                [-o FILE|-]\n"
+ 		"  defaults: /dev/zsdr0, 2000000 S/s, 100000000 Hz, gain -1 (auto), 10 s,\n"
+ 		"  stream discarded.  Exit status 1 if an overrun or hole was seen.\n");
+ 	exit(2);
+ }
+ 
+-int main(int argc, char **argv)
++static int run_once(const char *dev, const char *out, uint32_t rate,
++		   uint64_t freq, int32_t gain, double secs)
+ {
+-	const char *dev = "/dev/zsdr0", *out = NULL;
+-	uint32_t rate = 2000000;
+-	uint64_t freq = 100000000;
+-	int32_t gain = -1;
+-	double secs = 10;
+-	int opt, fd, ofd = -1;
++	int fd, ofd = -1, bad = 0;
+ 
+-	while ((opt = getopt(argc, argv, "d:r:f:g:t:o:h")) != -1) {
+-		switch (opt) {
+-		case 'd': dev = optarg; break;
+-		case 'r': rate = strtoul(optarg, NULL, 0); break;
+-		case 'f': freq = strtoull(optarg, NULL, 0); break;
+-		case 'g': gain = strtol(optarg, NULL, 0); break;
+-		case 't': secs = atof(optarg); break;
+-		case 'o': out = optarg; break;
+-		default: usage();
+-		}
+-	}
+ 	fd = open(dev, O_RDONLY);
+ 	if (fd < 0) {
+ 		perror(dev);
+@@ -85,7 +71,6 @@ int main(int argc, char **argv)
+ 	uint64_t ssi = 0, ssq = 0;
+ 	uint32_t ov0 = 0, ho0 = 0;
+ 	double t0 = now(), tick = t0 + 1, tend = t0 + secs;
+-	int bad = 0;
+ 
+ 	if (ioctl(fd, ZSDR_IOC_GET_STATUS, &st) == 0) {
+ 		fprintf(stderr, "rate %u freq %llu gain %d (max %u) status %#x ring %u\n",
+@@ -158,8 +143,40 @@ int main(int argc, char **argv)
+ 	}
+ 	ioctl(fd, ZSDR_IOC_STOP);
+ 	if (ioctl(fd, ZSDR_IOC_GET_STATUS, &st) == 0)
+-		fprintf(stderr, "total %llu bytes in %.1f s (%.0f B/s), overruns %u, holes %u\n",
++		fprintf(stderr, "total %llu bytes in %.1f s (%.0f B/s), overruns %u, holes %u, mismatches %u\n",
+ 			(unsigned long long)total, now() - t0, total / (now() - t0),
+-			st.overruns, st.holes);
++			st.overruns, st.holes, st.mismatches);
++	close(fd);
++	if (ofd > 1)
++		close(ofd);
++	return bad;
++}
++
++int main(int argc, char **argv)
++{
++	const char *dev = "/dev/zsdr0", *out = NULL;
++	uint32_t rate = 2000000;
++	uint64_t freq = 100000000;
++	int32_t gain = -1;
++	double secs = 10;
++	int opt, rep, n = 1, bad = 0;
++
++	while ((opt = getopt(argc, argv, "d:r:f:g:t:o:n:h")) != -1) {
++		switch (opt) {
++		case 'd': dev = optarg; break;
++		case 'r': rate = strtoul(optarg, NULL, 0); break;
++		case 'f': freq = strtoull(optarg, NULL, 0); break;
++		case 'g': gain = strtol(optarg, NULL, 0); break;
++		case 't': secs = atof(optarg); break;
++		case 'o': out = optarg; break;
++		case 'n': n = atoi(optarg); break;
++		default: usage();
++		}
++	}
++	for (rep = 0; rep < n; rep++) {
++		if (n > 1)
++			fprintf(stderr, "--- run %d of %d\n", rep + 1, n);
++		bad |= run_once(dev, out, rate, freq, gain, secs);
++	}
+ 	return bad;
+ }
+diff --git a/tools/zsdr/zsdr_tcp.c b/tools/zsdr/zsdr_tcp.c
+index 7f2f07d..a4383ec 100644
+--- a/tools/zsdr/zsdr_tcp.c
++++ b/tools/zsdr/zsdr_tcp.c
+@@ -170,10 +170,6 @@ static void serve(int cl, const char *devpath, uint32_t rate)
+ 				have = 0;
+ 			}
+ 		}
+-		if (p[1].revents & POLLERR) {
+-			fprintf(stderr, "stream stopped\n");
+-			break;
+-		}
+ 		if (p[1].revents & POLLIN) {
+ 			r = read(s.dev, buf, sizeof(buf));
+ 			if (r < 0) {
+@@ -186,6 +182,11 @@ static void serve(int cl, const char *devpath, uint32_t rate)
+ 				buf[i] ^= 0x80;
+ 			if (send_all(cl, buf, r) < 0)
+ 				break;
++			continue;	/* drain before looking at POLLERR */
++		}
++		if (p[1].revents & POLLERR) {
++			fprintf(stderr, "stream stopped\n");
++			break;
+ 		}
+ 	}
+ out:

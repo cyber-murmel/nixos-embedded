@@ -1,0 +1,31 @@
+From 50c1f3b6584df05c6b9fd6ffbcbe7a1addc7dd3f Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 22:17:13 +0100
+Subject: [PATCH] coreboard1: clk_ignore_unused, Zephyr owns the GMAC and SDR
+ clock gates
+
+Linux registers the EMAC gates but no Linux driver claims them since
+Step 1b, so clk_disable_unused switched the GMAC off under Zephyr on
+hart 0 and its stream stopped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ br2-external/board/esp32s31/linux-coreboard1.fragment | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/br2-external/board/esp32s31/linux-coreboard1.fragment b/br2-external/board/esp32s31/linux-coreboard1.fragment
+index 7579da8..234d7bf 100644
+--- a/br2-external/board/esp32s31/linux-coreboard1.fragment
++++ b/br2-external/board/esp32s31/linux-coreboard1.fragment
+@@ -4,7 +4,10 @@ CONFIG_BUILTIN_DTB_NAME="espressif/esp32s31_coreboard1"
+ # The UART is the only console.  The root is p2 of the USB stick with the
+ # disk signature of genimage.cfg, also when other USB disks are connected:
+ # rootwait waits for usb-storage, which scans a new stick after 1 s.
+-CONFIG_CMDLINE="earlycon=sbi console=ttyS0,115200 root=PARTUUID=45533331-02 rootfstype=ext4 rootwait rootflags=errors=remount-ro rw"
++# clk_ignore_unused: Zephyr on hart 0 owns the GMAC and the SDR peripherals,
++# whose gates Linux registers but does not claim; without it Linux turns them
++# off at late init and the Zephyr stream stops.
++CONFIG_CMDLINE="earlycon=sbi console=ttyS0,115200 clk_ignore_unused root=PARTUUID=45533331-02 rootfstype=ext4 rootwait rootflags=errors=remount-ro rw"
+ 
+ # The one USB port has the root stick, and no console takes input from a
+ # USB keyboard.  I2C stays for /dev/i2c-0 on ESP_I2C.

@@ -1,0 +1,55 @@
+From 8dc346ebc14d2d31f539fc493292666b5de92ee2 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 20:26:57 +0100
+Subject: [PATCH] Build flows: Zephyr host only for build-nobr.sh, loader for
+ the Makefile
+
+make BOARD=coreboard1 stops and points to scripts/build-nobr.sh; the
+Makefile passes ESP32S31_HOST=loader to OpenSBI; build-nobr.sh accepts
+only BOARD=coreboard1.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Makefile              | 7 ++++++-
+ scripts/build-nobr.sh | 3 +++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 51ae388..cc06430 100644
+--- a/Makefile
++++ b/Makefile
+@@ -5,6 +5,11 @@ BOARD ?= esp32s31
+ ifeq ($(filter $(BOARD),esp32s31 coreboard1 korvo1),)
+ $(error BOARD must be esp32s31, coreboard1 or korvo1, not "$(BOARD)")
+ endif
++# On this branch the CoreBoard-1 device tree has its DMA pool in PSRAM, which
++# works only with Zephyr on hart 0 (OpenSBI ESP32S31_HOST=zephyr).
++ifeq ($(BOARD),coreboard1)
++$(error BOARD=coreboard1 needs Zephyr on hart 0 on this branch: use scripts/build-nobr.sh)
++endif
+ 
+ # The version of the images: the tag of a release, else the commit.  CI sets
+ # it once for each job; the container and idf.py get it from the environment.
+@@ -232,7 +237,7 @@ opensbi:
+ 	@$(GMAKE) -C "$(OPENSBI_SRC)" \
+ 		PLATFORM_DIR="$(CURDIR)/opensbi/platform" PLATFORM=esp32s31 \
+ 		O="$(OPENSBI_OUT)" CROSS_COMPILE="$(CROSS_COMPILE)" \
+-		ESP32S31_FB_UNCACHED=$(FB_UNCACHED) \
++		ESP32S31_HOST=loader ESP32S31_FB_UNCACHED=$(FB_UNCACHED) \
+ 		ESP32S31_USB_SERIAL_JTAG_CONSOLE=$(USB_CONSOLE)
+ 	@cp "$(OPENSBI_OUT)/platform/esp32s31/firmware/fw_jump.elf" "$(BUILD_DIR)/opensbi.elf"
+ 	@cp "$(OPENSBI_OUT)/platform/esp32s31/firmware/fw_jump.bin" "$(BUILD_DIR)/opensbi.bin"
+diff --git a/scripts/build-nobr.sh b/scripts/build-nobr.sh
+index a80b953..f49b1a5 100755
+--- a/scripts/build-nobr.sh
++++ b/scripts/build-nobr.sh
+@@ -22,6 +22,9 @@ if [ -z "${CROSS_COMPILE:-}" ]; then
+ fi
+ 
+ : "${BOARD:=coreboard1}"
++# The OpenSBI build below is for Zephyr on hart 0 (ESP32S31_HOST=zephyr), which
++# only the CoreBoard-1 device tree and kernel fragments of this branch match.
++[ "$BOARD" = coreboard1 ] || { echo "build-nobr.sh builds only BOARD=coreboard1, not $BOARD" >&2; exit 1; }
+ : "${JOBS:=4}"
+ top=$PWD
+ # INITRAMFS_USERLAND=DIR (with busybox and libc.so of a musl riscv32

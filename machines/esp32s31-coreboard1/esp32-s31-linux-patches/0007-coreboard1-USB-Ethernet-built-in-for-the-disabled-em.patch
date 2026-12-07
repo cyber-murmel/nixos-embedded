@@ -1,0 +1,35 @@
+From 4d1611e6c3776f4edab66d4a3048627a1d3b4fe1 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 20:11:47 +0100
+Subject: [PATCH] coreboard1: USB Ethernet built in, for the disabled emac
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../board/esp32s31/linux-coreboard1.fragment       | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/br2-external/board/esp32s31/linux-coreboard1.fragment b/br2-external/board/esp32s31/linux-coreboard1.fragment
+index 3d86006..7579da8 100644
+--- a/br2-external/board/esp32s31/linux-coreboard1.fragment
++++ b/br2-external/board/esp32s31/linux-coreboard1.fragment
+@@ -7,10 +7,16 @@ CONFIG_BUILTIN_DTB_NAME="espressif/esp32s31_coreboard1"
+ CONFIG_CMDLINE="earlycon=sbi console=ttyS0,115200 root=PARTUUID=45533331-02 rootfstype=ext4 rootwait rootflags=errors=remount-ro rw"
+ 
+ # The one USB port has the root stick, and no console takes input from a
+-# USB keyboard.  I2C stays for /dev/i2c-0 on ESP_I2C.  The board has
+-# Ethernet: no USB Ethernet adapters.
+-# CONFIG_USB_USBNET is not set
+-# CONFIG_USB_RTL8152 is not set
++# USB keyboard.  I2C stays for /dev/i2c-0 on ESP_I2C.
++# Ethernet.  The GMAC is Zephyr's in Step 1b (&emac is disabled), so USB
++# Ethernet adapters are the network, built in (no module loading on the root).
++CONFIG_USB_USBNET=y
++CONFIG_USB_NET_CDCETHER=y
++CONFIG_USB_NET_CDC_NCM=y
++CONFIG_USB_RTL8152=y
++CONFIG_USB_NET_AX88179_178A=y
++CONFIG_USB_NET_AX8817X=y
++CONFIG_USB_NET_SMSC95XX=y
+ 
+ # Gigabit Ethernet: the GMAC of the SoC with stmmac, and the Motorcomm
+ # YT8531 PHY.  stmmac needs the ethtool netlink interface.  No PTP clock, so

@@ -1,0 +1,189 @@
+From 115177aa5d4af1eac196e38ebdeac046fc7fa359 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 16:31:40 +0100
+Subject: [PATCH] Build OpenSBI and the kernel without Buildroot
+
+shell.nix pins nixos-26.05 with a riscv32 GCC 15.3 (as Buildroot), and
+scripts/build-nobr.sh builds fw_jump.bin, Image and linux.size from the same
+inputs as the Buildroot build: the stock kernel release of the defconfig,
+linux/ and linux/patches, linux.config with the fragments, and OpenSBI with
+opensbi/patches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore            |   1 +
+ scripts/build-nobr.sh | 123 ++++++++++++++++++++++++++++++++++++++++++
+ shell.nix             |  25 +++++++++
+ 3 files changed, 149 insertions(+)
+ create mode 100755 scripts/build-nobr.sh
+ create mode 100644 shell.nix
+
+diff --git a/.gitignore b/.gitignore
+index 3375219..c42aafd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -7,3 +7,4 @@ logs/*.log
+ logs/*.json
+ local-overlay/*
+ !local-overlay/.empty
++/build-nobr/
+diff --git a/scripts/build-nobr.sh b/scripts/build-nobr.sh
+new file mode 100755
+index 0000000..1aa02e5
+--- /dev/null
++++ b/scripts/build-nobr.sh
+@@ -0,0 +1,123 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++# Build OpenSBI and the kernel of one board without Buildroot, with the
++# toolchain of shell.nix.  The same inputs as ci-build.sh and Buildroot:
++#   OpenSBI: external/opensbi + opensbi/patches/*.patch, PLATFORM=esp32s31
++#   kernel:  the stock release of the defconfig + linux/ (without patches/)
++#            + linux/patches/*.patch + the ESP-Hosted host driver, config
++#            linux.config + fragments of the defconfig, olddefconfig.
++#
++#   BOARD=coreboard1 scripts/build-nobr.sh     (coreboard1 is the default)
++#
++# Needs: the submodules external/opensbi and external/esp-hosted-linux, and
++# nix-shell (the script starts itself in shell.nix).
++# Output: build-nobr/BOARD/ with fw_jump.bin, Image and linux.size (the
++# last flash sector of the linux partition, with the size manifest).
++set -eu
++
++self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
++cd "$(dirname "$0")/.."
++if [ -z "${CROSS_COMPILE:-}" ]; then
++	exec nix-shell --pure shell.nix --run "sh $self $*"
++fi
++
++: "${BOARD:=coreboard1}"
++: "${JOBS:=4}"
++top=$PWD
++out=$top/build-nobr/$BOARD
++dl=$top/build-nobr/dl
++mkdir -p "$out" "$dl"
++nb="nice -n 19"
++br2=br2-external
++defconfig=$br2/configs/${BOARD}_defconfig
++
++# ---- OpenSBI ----
++src=$out/opensbi-src
++rm -rf "$src" "$out/opensbi"
++mkdir -p "$src"
++cp -R external/opensbi/. "$src/"
++rm -rf "$src/.git"
++for p in opensbi/patches/*.patch; do
++	patch -d "$src" -p1 -F0 -s <"$p" || { echo "$p does not apply" >&2; exit 1; }
++done
++# As the Makefile: an uncached frame buffer with the LCD, else the USB console.
++if grep -q '^CONFIG_ESP_CONSOLE_SECONDARY_NONE=y' "bootloader/sdkconfig.defaults.$BOARD"; then
++	fb=1 usb=0
++else
++	fb=0 usb=1
++fi
++$nb make -C "$src" -j"$JOBS" PLATFORM_DIR="$top/opensbi/platform" PLATFORM=esp32s31 \
++	O="$out/opensbi" CROSS_COMPILE="$CROSS_COMPILE" \
++	ESP32S31_FB_UNCACHED=$fb ESP32S31_USB_SERIAL_JTAG_CONSOLE=$usb
++cp "$out/opensbi/platform/esp32s31/firmware/fw_jump.bin" "$out/fw_jump.bin"
++cp "$out/opensbi/platform/esp32s31/firmware/fw_jump.elf" "$out/fw_jump.elf"
++
++# ---- kernel ----
++ver=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="\(.*\)"/\1/p' "$defconfig")
++tarball=linux-$ver.tar.xz
++if [ ! -f "$dl/$tarball" ]; then
++	major=${ver%%.*}
++	curl -fL -o "$dl/$tarball.part" \
++		"https://cdn.kernel.org/pub/linux/kernel/v$major.x/$tarball"
++	mv "$dl/$tarball.part" "$dl/$tarball"
++fi
++# The hash of the kernel.org release: add a line when the version changes.
++case $ver in
++7.3.5) sha=8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990 ;;
++*) echo "no hash for linux $ver in $0" >&2; exit 1 ;;
++esac
++echo "$sha  $dl/$tarball" | sha256sum -c -
++
++# linux.config builds regulatory.db into the kernel (CONFIG_EXTRA_FIRMWARE),
++# from the release of the wireless-regdb package of Buildroot.
++regdb=wireless-regdb-2026.09.03.tar.xz
++regdb_sha=b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d
++if [ ! -f "$dl/$regdb" ]; then
++	curl -fL -o "$dl/$regdb.part" \
++		"https://cdn.kernel.org/pub/software/network/wireless-regdb/$regdb"
++	mv "$dl/$regdb.part" "$dl/$regdb"
++fi
++echo "$regdb_sha  $dl/$regdb" | sha256sum -c -
++fw=$out/firmware
++rm -rf "$fw"
++mkdir -p "$fw"
++tar -C "$fw" --strip-components=1 -xf "$dl/$regdb" "${regdb%.tar.xz}/regulatory.db"
++
++ksrc=$out/linux-$ver
++rm -rf "$ksrc"
++tar -C "$out" -xf "$dl/$tarball"
++# Buildroot order: the extension and linux/ before the patches.
++tar -C linux --exclude=./patches --exclude='._*' --exclude=.DS_Store -cf - . |
++	tar -C "$ksrc" -xf -
++ehd=$ksrc/drivers/net/wireless/espressif/esp_hosted
++mkdir -p "$ehd"
++cp -R external/esp-hosted-linux/host/*.c external/esp-hosted-linux/host/include \
++	shared/esp32s31-hosted-shm.h "$ehd/"
++for p in linux/patches/*.patch; do
++	patch -d "$ksrc" -p1 -F0 -s <"$p" || { echo "$p does not apply" >&2; exit 1; }
++done
++
++# Buildroot: the custom config, the fragments merged over it, olddefconfig.
++kout=$out/kernel
++rm -rf "$kout"
++mkdir -p "$kout"
++frags=$(sed -n 's/^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="\(.*\)"/\1/p' "$defconfig" |
++	sed "s|\$(BR2_EXTERNAL_ESP32S31_PATH)|$top/$br2|g")
++kmake="make -C $ksrc O=$kout ARCH=riscv CROSS_COMPILE=$CROSS_COMPILE WERROR=0 \
++	KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=buildroot KBUILD_BUILD_HOST=buildroot"
++cp "$br2/board/esp32s31/linux.config" "$kout/.config"
++# shellcheck disable=SC2086
++(cd "$ksrc" && KCONFIG_CONFIG=$kout/.config \
++	scripts/kconfig/merge_config.sh -m "$kout/.config" $frags >"$kout/merge.log")
++# Buildroot has the firmware in its target tree: here in $fw.
++"$ksrc/scripts/config" --file "$kout/.config" --set-str EXTRA_FIRMWARE_DIR "$fw"
++$kmake olddefconfig
++SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) && export SOURCE_DATE_EPOCH
++KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C TZ=UTC date -d "@$SOURCE_DATE_EPOCH") && export KBUILD_BUILD_TIMESTAMP
++$nb $kmake -j"$JOBS" Image
++cp "$kout/arch/riscv/boot/Image" "$out/Image"
++
++# The size manifest of the loader: the project's own tool.
++$br2/board/esp32s31/mklinuxsize.py "$out/Image" "$out/linux.size"
++echo "kernel $(cat "$kout/include/config/kernel.release")"
++ls -l "$out/fw_jump.bin" "$out/Image" "$out/linux.size"
+diff --git a/shell.nix b/shell.nix
+new file mode 100644
+index 0000000..0aa14d9
+--- /dev/null
++++ b/shell.nix
+@@ -0,0 +1,25 @@
++# Build environment for scripts/build-nobr.sh (OpenSBI and the kernel
++# without Buildroot).  Enter with: nix-shell
++let
++  # nixos-26.05 release tarball.
++  nixpkgs = builtins.fetchTarball {
++    url = "https://releases.nixos.org/nixos/26.05/nixos-26.05.15642.64ac961a07ff/nixexprs.tar.xz";
++    sha256 = "07wyfzvv21f5jd80jlza1sjd8jblzb5ilk2rhjgm4841dmlfqinp";
++  };
++  pkgs = import nixpkgs { };
++  # A cross compiler without a libc: neither the kernel nor OpenSBI links one.
++  cross = pkgs.pkgsCross.riscv32;
++in
++pkgs.mkShell {
++  # The kernel and OpenSBI are freestanding: no fortify, PIE or stack protector
++  # from the wrapper.
++  hardeningDisable = [ "all" ];
++  nativeBuildInputs = with pkgs; [
++    cross.stdenvNoLibc.cc
++    gnumake bc flex bison openssl elfutils perl python3 cpio
++    gnupatch gnutar xz gzip rsync file which curl unzip git
++    ncurses pkg-config cacert
++  ];
++  SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
++  CROSS_COMPILE = "${cross.stdenvNoLibc.cc.targetPrefix}";
++}

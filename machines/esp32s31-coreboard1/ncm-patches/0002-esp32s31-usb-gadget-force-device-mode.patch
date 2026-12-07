@@ -1,0 +1,74 @@
+From: nixos-arm <nixos-arm@localhost>
+Subject: [PATCH] esp32s31: device mode: force the mode after the PHY reset, log the registers
+
+The PHY driver resets the core on every phy_init(), the gadget starts
+after a hw_disable()/hw_enable() pair, so GUSBCFG.ForceDevMode is gone
+when the gadget binds.  dwc2 forces device mode again there (as Zephyr
+does after its PHY is up), g_dma_desc is off with g_dma, and the PHY
+driver and the gadget log GUSBCFG, GOTGCTL, GHWCFG2/4, DCFG, DCTL, DSTS
+and the PHY control registers at start (dev_dbg).
+---
+diff --color -ruN a/drivers/phy/phy-esp32s31-usb.c b/drivers/phy/phy-esp32s31-usb.c
+--- a/drivers/phy/phy-esp32s31-usb.c
++++ b/drivers/phy/phy-esp32s31-usb.c
+@@ -98,6 +98,12 @@
+ 			      ESP32S31_USB_DM_PULLDOWN |
+ 			      ESP32S31_USB_DP_PULLDOWN, !priv->device);
+ 
++	dev_dbg(&phy->dev,
++		 "init (%s): clkrst %08x cnnt %08x usb_ctrl %08x otghs_ctrl %08x utmi_fc06 %08x\n",
++		 priv->device ? "device" : "host", readl(priv->clkrst),
++		 readl(priv->cnnt), readl(priv->usb_ctrl),
++		 readl(priv->otghs_ctrl), readl(priv->utmi_fc06));
++
+ 	return 0;
+ }
+ 
+diff --color -ruN a/drivers/usb/dwc2/gadget.c b/drivers/usb/dwc2/gadget.c
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -4574,6 +4574,17 @@
+ 		ret = dwc2_lowlevel_hw_enable(hsotg);
+ 		if (ret)
+ 			goto err;
++
++		/*
++		 * The ESP32-S31 PHY driver resets the core (AHB and APB reset)
++		 * on every phy_init(), the probe's hw_disable()/hw_enable()
++		 * pair included, which clears GUSBCFG.ForceDevMode set by
++		 * dwc2_force_dr_mode() at probe.  Without it the core follows
++		 * the ID input of the PHY.  Zephyr forces device mode after
++		 * the PHY is up, so do the same.  Sleeps (25 ms): no lock.
++		 */
++		if (of_device_is_compatible(hsotg->dev->of_node, "esp,esp32s31-usb"))
++			dwc2_force_dr_mode(hsotg);
+ 	}
+ 
+ 	if (!IS_ERR_OR_NULL(hsotg->uphy))
+@@ -4584,6 +4595,15 @@
+ 		dwc2_hsotg_init(hsotg);
+ 		dwc2_hsotg_core_init_disconnected(hsotg, false);
+ 	}
++	if (of_device_is_compatible(hsotg->dev->of_node, "esp,esp32s31-usb"))
++		dev_dbg(hsotg->dev,
++			 "GUSBCFG %08x GOTGCTL %08x GOTGINT %08x GINTSTS %08x GINTMSK %08x GAHBCFG %08x GHWCFG2 %08x GHWCFG4 %08x DCFG %08x DCTL %08x DSTS %08x is_device %d\n",
++			 dwc2_readl(hsotg, GUSBCFG), dwc2_readl(hsotg, GOTGCTL),
++			 dwc2_readl(hsotg, GOTGINT), dwc2_readl(hsotg, GINTSTS),
++			 dwc2_readl(hsotg, GINTMSK), dwc2_readl(hsotg, GAHBCFG),
++			 dwc2_readl(hsotg, GHWCFG2), dwc2_readl(hsotg, GHWCFG4),
++			 dwc2_readl(hsotg, DCFG), dwc2_readl(hsotg, DCTL),
++			 dwc2_readl(hsotg, DSTS), dwc2_hw_is_device(hsotg));
+ 
+ 	hsotg->enabled = 0;
+ 	spin_unlock_irqrestore(&hsotg->lock, flags);
+diff --color -ruN a/drivers/usb/dwc2/params.c b/drivers/usb/dwc2/params.c
+--- a/drivers/usb/dwc2/params.c
++++ b/drivers/usb/dwc2/params.c
+@@ -31,6 +31,7 @@
+ 
+ 	/* The defaults set the host DMA.  Turn off the gadget DMA. */
+ 	p->g_dma = false;
++	p->g_dma_desc = false;
+ 	/* The reset FIFO sizes are larger than the 896-word controller RAM. */
+ 	p->host_rx_fifo_size = 512;
+ 	p->host_nperio_tx_fifo_size = 256;

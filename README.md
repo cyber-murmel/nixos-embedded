@@ -54,7 +54,7 @@ Every machine builds an immutable A/B appliance image, following the [nixcademy 
 - The board's U-Boot boots systemd-boot through UEFI, which starts a unified kernel image (UKI) from the FAT `ESP` partition.
 - `/nix/store` is a read-only squashfs slot named `nix-store_<version>`. The UKI of each version pins its own slot, so an update writes the inactive slot and a new UKI, and the next boot switches over. systemd-boot keeps the previous UKI as a fallback entry.
 - `/` is a small ext4 partition for state. It grows to fill the card on first boot.
-- The system has no nix, no perl and no bash login shell: busybox provides the command line tools, systemd the rest ([`nixos/minification.nix`](./nixos/minification.nix)).
+- The system has no nix, no perl and no bash login shell: busybox provides the command line tools, systemd the rest ([`nixos/minification.nix`](./nixos/minification.nix)). The ESP32-S31 has no systemd at all, it uses busybox-init ([`nixos/busybox-init.md`](./nixos/busybox-init.md)).
 
 The initial password of `nixos` is `nixos` (serial console or SSH). `users.mutableUsers` is false on the appliance, so a password changed on the device does not persist. Set `users.users.nixos.hashedPassword` or an SSH key in `nixos/custom.nix` instead (see [`custom-template.nix`](./nixos/custom-template.nix)); an SSH key disables SSH password logins. A nixpkgs with systemd-sysupdate support is required (tested with nixos-26.05).
 
@@ -197,6 +197,13 @@ Tested on hardware: the factory U-Boot starts the second U-Boot from microSD, an
 
 ## Wandboard
 [`machines/wandboard`](./machines/wandboard/) (i.MX6, armv7l). The boot ROM reads U-Boot SPL at 1 KiB, where a GPT normally keeps its partition entries. The build therefore moves the GPT entry array to sector 2016, behind SPL (1 KiB) and `u-boot.img` (69 KiB). Repartitioning the card with other tools may move the entries back and overwrite the bootloader. The kernel is cross compiled from `imx_v6_v7_defconfig` and trimmed to this board (see [`linux.nix`](./machines/wandboard/linux.nix)).
+
+## ESP32-S31 CoreBoard-1
+[`machines/esp32s31-coreboard1`](./machines/esp32s31-coreboard1/) (ESP32-S31, rv32 soft-float musl, about 11 MB RAM): Linux runs on hart 1 beside Zephyr on hart 0. Details, flashing and the build outputs are in the [machine README](./machines/esp32s31-coreboard1/README.md).
+
+- **Init:** busybox-init ([`nixos/busybox-init.md`](./nixos/busybox-init.md)), not systemd: stock NixOS with systemd does not boot at 11 MB.
+- **Root:** NFSv3 over TCP, served by the HIL runner (the ROC, [`roles/zephyr-hil`](./roles/zephyr-hil/README.md) option `usbNetworks.s31`) over the board's USB port as a CDC-NCM gadget (10.31.0.1 / 10.31.0.2). The export `/srv/s31` is filled with `populate-netroot` (see the machine README).
+- **Status:** verified on hardware: the gadget enumerates, the NFS root boots with busybox-init, the shell works; `MemTotal` is about 11192 kB, about 6.9 MB available. Not tested on hardware: the USB stick / slot image and `bb-update` slot updates.
 
 ## Raspberry Pi 3 / Zero W
 [`machines/raspberry-pi-3`](./machines/raspberry-pi-3/) (aarch64, also Pi 3 B+, CM3 and Zero 2 W) and [`machines/raspberry-pi-zero-w`](./machines/raspberry-pi-zero-w/) (armv6l). The first partition holds the Pi firmware, `config.txt` and U-Boot, which the firmware starts as its kernel (`kernel=u-boot.bin`). Edit `raspberryPi.configTxt` for firmware settings. The store slots are files, see [A/B images](#ab-images-and-ota-updates). The serial console is on the GPIO header at 115200 baud. The Zero W kernel is trimmed to the board (see [`linux.nix`](./machines/raspberry-pi-zero-w/linux.nix)). On-board Wi-Fi and Bluetooth are supported on both: the firmware is included, BlueZ (`bluetoothctl`) runs and `wpa_supplicant` is enabled, so add your networks under `networking.wireless.networks` in `nixos/custom.nix` (see `nixos/custom-template.nix`).

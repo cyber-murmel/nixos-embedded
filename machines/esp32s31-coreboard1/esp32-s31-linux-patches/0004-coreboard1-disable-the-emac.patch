@@ -1,0 +1,24 @@
+From b6977e5f0530d552af9190a9fc6451eb9ef13149 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 19:57:38 +0100
+Subject: [PATCH] coreboard1: disable the emac
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+index d9f85d8..bcb65c8 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+@@ -116,7 +116,8 @@
+ 	pinctrl-0 = <&rgmii_cfg>, <&mdio_cfg>;
+ 	phy-mode = "rgmii-id";
+ 	phy-handle = <&phy0>;
+-	status = "okay";
++	/* Zephyr on hart 0 takes the GMAC; its DMA cannot reach PSRAM anyway. */
++	status = "disabled";
+ 
+ 	mdio {
+ 		compatible = "snps,dwmac-mdio";

@@ -1,0 +1,38 @@
+From ee408c12029fc431c135136a4e2d3aa5736af0b9 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 20:02:04 +0100
+Subject: [PATCH] linux: let the ESP32-S31 turn the SRAM trap code off
+
+RISCV_TRAP_SRAM had no prompt, so CONFIG_RISCV_TRAP_SRAM=n in a fragment
+did not stick against the imply of SOC_ESP32S31.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ...ESP32-S31-turn-the-SRAM-trap-code-off.patch | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+ create mode 100644 linux/patches/0025-riscv-let-the-ESP32-S31-turn-the-SRAM-trap-code-off.patch
+
+diff --git a/linux/patches/0025-riscv-let-the-ESP32-S31-turn-the-SRAM-trap-code-off.patch b/linux/patches/0025-riscv-let-the-ESP32-S31-turn-the-SRAM-trap-code-off.patch
+new file mode 100644
+index 0000000..a58d6b7
+--- /dev/null
++++ b/linux/patches/0025-riscv-let-the-ESP32-S31-turn-the-SRAM-trap-code-off.patch
+@@ -0,0 +1,18 @@
++Subject: [PATCH] riscv: let the ESP32-S31 turn the SRAM trap code off
++
++RISCV_TRAP_SRAM had no prompt, so the implication of SOC_ESP32S31 could not be
++overridden.  A board that gives the TCM SRAM to another core builds with it off.
++
++Upstream: not sent
++---
++--- a/arch/riscv/Kconfig
+++++ b/arch/riscv/Kconfig
++@@ -939,7 +939,7 @@
++ 	  affects irq stack size, which is equal to thread stack size.
++ 
++ config RISCV_TRAP_SRAM
++-	bool
+++	bool "Run the trap code from on-chip SRAM" if SOC_ESP32S31
++ 	depends on MMU && 32BIT && !XIP_KERNEL && !RELOCATABLE && !STRICT_KERNEL_RWX
++ 	depends on !JUMP_LABEL
++ 	help

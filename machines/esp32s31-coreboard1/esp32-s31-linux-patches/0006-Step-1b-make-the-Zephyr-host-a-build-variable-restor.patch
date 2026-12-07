@@ -1,0 +1,205 @@
+From 08dcfa385c0b338e430d168b10644ad247a0b8d2 Mon Sep 17 00:00:00 2001
+From: marble <git@computer-in.love>
+Date: Sat, 5 Dec 2026 20:11:47 +0100
+Subject: [PATCH] Step 1b: make the Zephyr host a build variable, restore the
+ SRAM nodes of the other boards
+
+ESP32S31_HOST (loader by default, zephyr for build-nobr.sh) selects the
+mailbox at 0x2f01f000 and the uncached 64 KiB DMA pool at 0x50f40000.
+The loader keeps the shared block at 0x2f050000.  The mailbox node moves
+to the CoreBoard-1 DTS; the generic board gets its SRAM dma-pool back and
+Korvo-1 its trap-sram node.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../riscv/boot/dts/espressif/esp32s31.dts     | 19 +++++++++++++++++++
+ .../riscv/boot/dts/espressif/esp32s31.dtsi    |  9 ---------
+ .../dts/espressif/esp32s31_coreboard1.dts     |  9 +++++++++
+ .../boot/dts/espressif/esp32s31_korvo1.dts    |  7 ++++++-
+ opensbi/platform/esp32s31/objects.mk          | 15 ++++++++++++++-
+ opensbi/platform/esp32s31/platform.c          | 13 +++++++++----
+ scripts/build-nobr.sh                         |  5 +++--
+ 7 files changed, 60 insertions(+), 17 deletions(-)
+
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
+index 792ca0a..84af61f 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -54,6 +54,25 @@
+  * The "rootfs" and "data" partitions of partitions-esp32s31.csv.
+  */
+ / {
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* Coherent DMA in SRAM, and the trap code (CONFIG_RISCV_TRAP_SRAM_PHYS). */
++		dma_pool: dma-pool@2f040000 {
++			compatible = "shared-dma-pool";
++			reg = <0x2f040000 0xe000>;
++			linux,dma-default;
++			no-map;
++		};
++
++		trap-sram@2f04e000 {
++			reg = <0x2f04e000 0x2000>;
++			no-map;
++		};
++	};
++
+ 	soc {
+ 		wifi: wifi@2f050000 {
+ 			compatible = "esp,esp32s31-hosted-shm";
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi b/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
+index d0c9b7d..e126f5d 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31.dtsi
+@@ -37,15 +37,6 @@
+ 			no-map;
+ 		};
+ 
+-		/*
+-		 * The mailbox page of hart 0 (Zephyr): HOST_REQ and the cache lock
+-		 * word, used by OpenSBI only.  Linux never maps it.
+-		 */
+-		mailbox@2f01f000 {
+-			reg = <0x2f01f000 0x1000>;
+-			no-map;
+-		};
+-
+ 		/* The heap of the radio firmware on hart 0 (main.c of the loader). */
+ 		fw-heap@50e80000 {
+ 			reg = <0x50e80000 0x40000>;
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+index bcb65c8..9824036 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31_coreboard1.dts
+@@ -24,6 +24,15 @@
+ };
+ 
+ &{/reserved-memory} {
++	/*
++	 * The mailbox page of hart 0 (Zephyr): HOST_REQ and the cache lock
++	 * word, used by OpenSBI only.  Linux never maps it.
++	 */
++	mailbox@2f01f000 {
++		reg = <0x2f01f000 0x1000>;
++		no-map;
++	};
++
+ 	/* Coherent DMA in PSRAM: OpenSBI makes it uncached for hart 1 (PMA). */
+ 	dma_pool: dma-pool@50f40000 {
+ 		compatible = "shared-dma-pool";
+diff --git a/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts b/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
+index 901ea42..64ff41c 100644
+--- a/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
++++ b/linux/arch/riscv/boot/dts/espressif/esp32s31_korvo1.dts
+@@ -13,7 +13,7 @@
+ 	compatible = "esp,esp32s31-korvo-1", "esp,esp32s31";
+ 
+ 	reserved-memory {
+-		/* Korvo-1 keeps the coherent DMA pool in SRAM. */
++		/* Coherent DMA in SRAM, and the trap code (CONFIG_RISCV_TRAP_SRAM_PHYS). */
+ 		dma_pool: dma-pool@2f040000 {
+ 			compatible = "shared-dma-pool";
+ 			reg = <0x2f040000 0xe000>;
+@@ -21,6 +21,11 @@
+ 			no-map;
+ 		};
+ 
++		trap-sram@2f04e000 {
++			reg = <0x2f04e000 0x2000>;
++			no-map;
++		};
++
+ 		/* The LCD DMA reads it after the handoff, uncached (PMA). */
+ 		fb_region: framebuffer@50f40000 {
+ 			reg = <0x50f40000 0xc0000>;
+diff --git a/opensbi/platform/esp32s31/objects.mk b/opensbi/platform/esp32s31/objects.mk
+index 0cfe57f..a74ff46 100644
+--- a/opensbi/platform/esp32s31/objects.mk
++++ b/opensbi/platform/esp32s31/objects.mk
+@@ -4,12 +4,25 @@ ESP32S31_USB_SERIAL_JTAG_CONSOLE ?= 1
+ # Uncached frame buffer for the LCD.  The Makefile sets it from the loader config.
+ ESP32S31_FB_UNCACHED ?= 0
+ 
++# The host on hart 0: "loader" (the ESP-IDF loader, the mailbox is the control
++# words of the shared block at 0x2f050000) or "zephyr" (Zephyr, the mailbox
++# page at 0x2f01f000, and a 64 KiB uncached DMA pool in PSRAM on CoreBoard-1).
++ESP32S31_HOST ?= loader
++ifeq ($(ESP32S31_HOST),zephyr)
++ESP32S31_HOST_ZEPHYR = 1
++else ifeq ($(ESP32S31_HOST),loader)
++ESP32S31_HOST_ZEPHYR = 0
++else
++$(error ESP32S31_HOST must be loader or zephyr)
++endif
++
+ # The shared-memory layout of the ESP-Hosted firmware, for poweroff and
+ # the cache lock.
+ platform-genflags-y = -DFW_NO_MSTATUSH -DCLIC_NO_SIE \
+ 	-I$(platform_src_dir)/../../../shared \
+ 	-DESP32S31_USB_SERIAL_JTAG_CONSOLE=$(ESP32S31_USB_SERIAL_JTAG_CONSOLE) \
+-	-DESP32S31_FB_UNCACHED=$(ESP32S31_FB_UNCACHED)
++	-DESP32S31_FB_UNCACHED=$(ESP32S31_FB_UNCACHED) \
++	-DESP32S31_HOST_ZEPHYR=$(ESP32S31_HOST_ZEPHYR)
+ 
+ PLATFORM_RISCV_XLEN = 32
+ PLATFORM_RISCV_ABI = ilp32
+diff --git a/opensbi/platform/esp32s31/platform.c b/opensbi/platform/esp32s31/platform.c
+index 63179f7..38b4b3a 100644
+--- a/opensbi/platform/esp32s31/platform.c
++++ b/opensbi/platform/esp32s31/platform.c
+@@ -16,11 +16,16 @@
+ #include "esp32s31-hosted-shm.h"
+ 
+ /*
+- * The mailbox page in the top 4 KiB of TCM group 0, owned by hart 0 (Zephyr):
+- * HOST_REQ and CACHE_LOCK at the offsets of the old shared block.  The only
+- * SRAM that OpenSBI touches.
++ * The words that OpenSBI shares with hart 0: HOST_REQ and CACHE_LOCK.  With
++ * Zephyr they are in the mailbox page in the top 4 KiB of TCM group 0, the
++ * only SRAM that OpenSBI touches.  With the ESP-IDF loader they are the
++ * control words of the shared block.
+  */
++#if ESP32S31_HOST_ZEPHYR
+ #define ESP32S31_MAILBOX_BASE		0x2f01f000UL
++#else
++#define ESP32S31_MAILBOX_BASE		(ESP_SHM_ADDR + ESP_SHM_CTRL)
++#endif
+ #define ESP32S31_MAILBOX_HOST_REQ	(ESP32S31_MAILBOX_BASE + ESP_SHM_HOST_REQ_OFF)
+ #define ESP32S31_MAILBOX_CACHE_LOCK	(ESP32S31_MAILBOX_BASE + ESP_SHM_CACHE_LOCK_OFF)
+ 
+@@ -133,7 +138,7 @@ static void esp32s31_pma_init(void)
+ 	csr_write_num(ESP32S31_PMAADDR0 + 1,
+ 		      ESP32S31_PMA_NAPOT(0x50f80000UL, 0x00080000UL));
+ 	csr_write_num(ESP32S31_PMACFG0 + 1, ESP32S31_PMA_RW_UNCACHED);
+-#else
++#elif ESP32S31_HOST_ZEPHYR
+ 	/* CoreBoard-1: the 64 KiB coherent DMA pool of Linux (dma-pool in the DTS). */
+ 	csr_write_num(ESP32S31_PMAADDR0,
+ 		      ESP32S31_PMA_NAPOT(0x50f40000UL, 0x00010000UL));
+diff --git a/scripts/build-nobr.sh b/scripts/build-nobr.sh
+index 77678bd..a80b953 100755
+--- a/scripts/build-nobr.sh
++++ b/scripts/build-nobr.sh
+@@ -43,7 +43,8 @@ rm -rf "$src/.git"
+ for p in opensbi/patches/*.patch; do
+ 	patch -d "$src" -p1 -F0 -s <"$p" || { echo "$p does not apply" >&2; exit 1; }
+ done
+-# As the Makefile: an uncached frame buffer with the LCD, else the USB console.
++# This build is for Zephyr on hart 0 (ESP32S31_HOST=zephyr; the Makefile and
++# Buildroot flow keep the loader).  As the Makefile: an uncached frame buffer with the LCD, else the USB console.
+ if grep -q '^CONFIG_ESP_CONSOLE_SECONDARY_NONE=y' "bootloader/sdkconfig.defaults.$BOARD"; then
+ 	fb=1 usb=0
+ else
+@@ -51,7 +52,7 @@ else
+ fi
+ $nb make -C "$src" -j"$JOBS" PLATFORM_DIR="$top/opensbi/platform" PLATFORM=esp32s31 \
+ 	O="$out/opensbi" CROSS_COMPILE="$CROSS_COMPILE" \
+-	ESP32S31_FB_UNCACHED=$fb ESP32S31_USB_SERIAL_JTAG_CONSOLE=$usb
++	ESP32S31_HOST=zephyr ESP32S31_FB_UNCACHED=$fb ESP32S31_USB_SERIAL_JTAG_CONSOLE=$usb
+ cp "$out/opensbi/platform/esp32s31/firmware/fw_jump.bin" "$out/fw_jump.bin"
+ cp "$out/opensbi/platform/esp32s31/firmware/fw_jump.elf" "$out/fw_jump.elf"
+ 
