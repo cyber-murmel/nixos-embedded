@@ -113,6 +113,15 @@ in
       description = "Base URL serving the files of system.build.sysupdate-package.";
     };
 
+    systemdSysupdate.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install the systemd-sysupdate definitions and timer. The sysupdate-package is
+        built either way.
+      '';
+    };
+
     autoUpdate = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -217,7 +226,9 @@ in
         fsType = "vfat";
         options = [ "umask=0077" ];
       };
+    }
 
+    (lib.mkIf cfg.systemdSysupdate.enable {
       systemd.sysupdate = {
         enable = true;
 
@@ -278,7 +289,9 @@ in
       };
 
       systemd.timers.systemd-sysupdate.wantedBy = lib.mkIf (!cfg.autoUpdate) (lib.mkForce [ ]);
+    })
 
+    {
       # The store is zstd compressed: a partition slot image is mostly zero padding.
       # sysupdate decompresses url-file sources before writing them.
       system.build.sysupdate-package =
@@ -307,7 +320,9 @@ in
       };
 
       # Grow the root partition to the size of the card on first boot.
-      boot.initrd.systemd.repart = {
+      # (a board with a scripted initrd must grow the root partition itself, see
+      # machines/luckfox-pico-mini)
+      boot.initrd.systemd.repart = lib.mkIf config.boot.initrd.systemd.enable {
         enable = true;
         discard = false;
       };

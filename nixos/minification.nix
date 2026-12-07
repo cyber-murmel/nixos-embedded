@@ -11,10 +11,10 @@ with lib;
     defaultPackages = lib.mkForce [];
     # busybox provides the shell and the usual tools (ls, cp, ip, wget, vi, ...);
     # systemd provides systemctl, journalctl and updatectl.
-    systemPackages = lib.mkForce [
-      config.systemd.package
-      (lib.lowPrio pkgs.busybox) # systemd's reboot/poweroff/... win
-    ];
+    systemPackages = lib.mkForce (
+      lib.optional (!(config.busyboxInit.enable or false)) config.systemd.package
+      ++ [ (lib.lowPrio pkgs.busybox) ] # systemd's reboot/poweroff/... win
+    );
   };
 
   documentation = {
