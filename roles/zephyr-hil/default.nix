@@ -16,6 +16,8 @@ let
     "dialout"
     "plugdev"
   ];
+  # the user and the CI runners also run hil-usb bind/unbind
+  usbipGroups = groups ++ [ "usbip" ];
 
   python = pkgs.python3.withPackages (
     ps: with ps; [
@@ -63,25 +65,28 @@ let
     runtimeInputs = [
       usbip
       pkgs.usbutils
+      pkgs.coreutils
+      pkgs.gnugrep
     ];
     text = ''
-      sudo=
-      if [ "$(id -u)" != 0 ]; then sudo=/run/wrappers/bin/sudo; fi
+      # bind and unbind write to sysfs files that the group usbip may write (hil-usb-permissions)
+      denied() {
+        if [ "$(id -u)" != 0 ] && ! id -nG | tr ' ' '\n' | grep -qx usbip; then
+          echo "hil-usb: user $(id -un) is not in the group usbip" >&2
+        fi
+      }
       case "''${1:-}" in
         list)
-          # shellcheck disable=SC2086
           usbip list -l
           ;;
         bind)
           [ -n "''${2:-}" ] || { echo "usage: hil-usb bind <busid>" >&2; exit 1; }
           # a bound device is exported by usbipd and is not usable on this board
-          # shellcheck disable=SC2086
-          $sudo usbip bind -b "$2"
+          usbip bind -b "$2" || { denied; exit 1; }
           ;;
         unbind)
           [ -n "''${2:-}" ] || { echo "usage: hil-usb unbind <busid>" >&2; exit 1; }
-          # shellcheck disable=SC2086
-          $sudo usbip unbind -b "$2"
+          usbip unbind -b "$2" || { denied; exit 1; }
           ;;
         *)
           echo "usage: hil-usb list | bind <busid> | unbind <busid>" >&2
@@ -92,9 +97,31 @@ let
     '';
   };
 
+  # chgrp/chmod the usbip files of the given drivers under /sys/bus/usb/drivers
+  usbipPermissions = pkgs.writeShellScript "hil-usb-permissions" ''
+    d=/sys/bus/usb/drivers
+    for drv in "$@"; do
+      case $drv in
+        usb) files="bind unbind" ;;
+        usbip-host) files="bind unbind rebind" ;;
+        *) continue ;;
+      esac
+      for f in $files; do
+        ${pkgs.coreutils}/bin/chgrp usbip "$d/$drv/$f" && ${pkgs.coreutils}/bin/chmod 0220 "$d/$drv/$f" || true
+      done
+      if [ "$drv" = usbip-host ]; then
+        ${pkgs.coreutils}/bin/chgrp usbip "$d/$drv/match_busid" && ${pkgs.coreutils}/bin/chmod 0664 "$d/$drv/match_busid" || true
+      fi
+    done
+  '';
+
   autoBind = pkgs.writeShellScript "hil-usb-autobind" ''
     exec ${usbip}/bin/usbip bind -b "$1"
   '';
+
+  nfsExports = lib.concatMap (n: n.nfsExports) (lib.attrValues cfg.usbNetworks);
+  exportPath = e: if lib.isString e then lib.head (lib.splitString " " e) else e.path;
+  formatExport = e: if lib.isString e then e else "${e.path} ${e.clients}(${e.options})";
 
   # Only this machine may talk to these services.
   localOnly = {
@@ -150,11 +177,56 @@ let
 
   # runner services need the serial and probe devices
   runnerService = {
-    SupplementaryGroups = groups;
+    SupplementaryGroups = usbipGroups;
   };
 in
 {
   options.roleConfig.zephyr-hil = {
+    usbNetworks = mkOption {
+      default = { };
+      description = ''
+        Networks over a USB Ethernet gadget (CDC-NCM) of a device under test. The host interface with the
+        given MAC is renamed to the attribute name and gets the address whenever it appears, so it comes
+        back after the device re-enumerates. Boot does not wait for it. If a network has nfsExports, the
+        kernel NFS server runs (NFSv3 over TCP only) and the firewall trusts only these interfaces.
+      '';
+      type = types.attrsOf (
+        types.submodule {
+          options = {
+            mac = mkOption {
+              type = types.str;
+              example = "02:53:31:00:00:01";
+              description = "MAC address of the host side interface of the gadget link.";
+            };
+            address = mkOption {
+              type = types.str;
+              example = "10.31.0.1/24";
+              description = "Address of this machine on the link, in CIDR notation.";
+            };
+            nfsExports = mkOption {
+              default = [ ];
+              example = [ "/srv/s31 10.31.0.2(rw,no_root_squash,no_subtree_check,insecure)" ];
+              description = "Lines for /etc/exports, or attribute sets that are formatted into one.";
+              type = types.listOf (
+                types.either types.str (
+                  types.submodule {
+                    options = {
+                      path = mkOption { type = types.str; };
+                      clients = mkOption { type = types.str; };
+                      options = mkOption {
+                        type = types.str;
+                        default = "rw,no_subtree_check";
+                      };
+                    };
+                  }
+                )
+              );
+            };
+          };
+        }
+      );
+    };
+
     usbip.autoBind = mkOption {
       type = types.listOf (types.strMatching "[0-9a-f]{4}:[0-9a-f]{4}");
       default = [ ];
@@ -296,8 +368,10 @@ in
         users.groups = {
           dialout = { };
           plugdev = { };
+          # may write the sysfs files that usbip bind and unbind use, see hil-usb-permissions
+          usbip = { };
         };
-        users.users.nixos.extraGroups = groups;
+        users.users.nixos.extraGroups = usbipGroups;
 
         services.udev.packages = with pkgs; [
           openocd
@@ -322,7 +396,10 @@ in
               "c251" # Keil
             ];
           in
-          lib.concatMapStrings (v: ''
+          ''
+            ACTION=="add", SUBSYSTEM=="drivers", KERNEL=="usb|usbip-host", RUN+="${usbipPermissions} %k"
+          ''
+          + lib.concatMapStrings (v: ''
             SUBSYSTEM=="usb", ATTR{idVendor}=="${v}", MODE="0660", GROUP="plugdev"
           '') vendors
           + lib.concatMapStrings (
@@ -357,6 +434,22 @@ in
           ];
 
         boot.kernelModules = [ "usbip-host" ];
+
+        # usbip bind/unbind without root: the group usbip may write these sysfs files (they
+        # exist once usbip-host is loaded, the usb driver ones always). Two triggers:
+        # this oneshot after the module load at boot (the usb driver registers before udev
+        # runs), and a udev rule for each driver add event (module reload). Each file is
+        # handled on its own, a missing one does not stop the others.
+        systemd.services.hil-usb-permissions = {
+          description = "Let the group usbip write the usbip sysfs files";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "systemd-modules-load.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${usbipPermissions} usb usbip-host";
+          };
+        };
 
         systemd.services.usbipd = {
           description = "USB/IP daemon (localhost only, use ssh -L 3240:127.0.0.1:3240)";
@@ -404,6 +497,50 @@ in
         ) cfg.gdbServers;
       }
 
+      (lib.mkIf (cfg.usbNetworks != { }) {
+        # udev renames the interface by MAC, networkd configures it each time it appears.
+        systemd.network.links = lib.mapAttrs' (
+          name: n:
+          lib.nameValuePair "40-usb-${name}" {
+            matchConfig = {
+              MACAddress = n.mac;
+              Type = "ether";
+            };
+            linkConfig.Name = name;
+          }
+        ) cfg.usbNetworks;
+        systemd.network.networks = lib.mapAttrs' (
+          name: n:
+          lib.nameValuePair "40-usb-${name}" {
+            matchConfig.Name = name;
+            address = [ n.address ];
+            networkConfig.ConfigureWithoutCarrier = true;
+            linkConfig.RequiredForOnline = "no";
+          }
+        ) cfg.usbNetworks;
+      })
+
+      (lib.mkIf (nfsExports != [ ]) {
+        services.nfs.server = {
+          enable = true;
+          exports = lib.concatStringsSep "\n" (map formatExport nfsExports) + "\n";
+        };
+        services.nfs.settings.nfsd = {
+          vers2 = false;
+          vers3 = true;
+          vers4 = false;
+          udp = false;
+          tcp = true;
+        };
+        systemd.tmpfiles.rules = map (e: "d ${exportPath e} 0755 root root -") nfsExports;
+        # rpcbind (111), mountd and nfsd (2049) only on the USB links. They listen on all
+        # addresses, so the firewall (off by default in minification.nix) has to be on.
+        networking.firewall.enable = true;
+        networking.firewall.trustedInterfaces = lib.attrNames (
+          lib.filterAttrs (_: n: n.nfsExports != [ ]) cfg.usbNetworks
+        );
+      })
+
       (lib.mkIf cfg.ci.github.enable {
         services.github-runners.hil = {
           enable = true;
@@ -413,6 +550,8 @@ in
           serviceOverrides = runnerService // {
             PrivateDevices = false;
             PrivateUsers = false;
+            # hil-usb bind writes to /sys
+            ProtectKernelTunables = false;
             # the module sets ProtectClock (and with it a closed device cgroup)
             ProtectClock = false;
             DeviceAllow = [
